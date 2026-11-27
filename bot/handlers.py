@@ -143,6 +143,7 @@ def _build_welcome_keyboard(
     bot_username: str,
     is_admin: bool = False,
     web_url: str = "",
+    source_url: str = "",
 ) -> InlineKeyboardMarkup:
     copy_target = f"@{bot_username}" if bot_username else "DiaTh"
     web_btn = (
@@ -154,6 +155,12 @@ def _build_welcome_keyboard(
         if web_url.startswith("https://")
         else InlineKeyboardButton(text="🌐 Веб-панель (архив чатов)", callback_data="menu:web")
     )
+    info_row: list[InlineKeyboardButton] = [
+        InlineKeyboardButton(text="⌘ Команды", callback_data="menu:commands"),
+    ]
+    if source_url.startswith("https://"):
+        info_row.append(InlineKeyboardButton(text="💻 Сурсы", url=source_url))
+
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
@@ -172,13 +179,9 @@ def _build_welcome_keyboard(
             InlineKeyboardButton(text="💾 Память", callback_data="menu:storage"),
             InlineKeyboardButton(text="🎛 Настройки", callback_data="menu:settings"),
         ],
-        [
-            InlineKeyboardButton(text="⌘ Команды", callback_data="menu:commands"),
-            web_btn,
-        ],
+        info_row,
+        [web_btn],
     ]
-    if is_admin:
-        rows.append([InlineKeyboardButton(text="👑 Админ-панель", callback_data="menu:admin")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -221,16 +224,18 @@ def _build_settings_keyboard(s: UserSettings) -> InlineKeyboardMarkup:
 
 
 def _build_panel_nav_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
-    row = [
-        InlineKeyboardButton(text="📡 Статус", callback_data="menu:status"),
-        InlineKeyboardButton(text="📊 Статистика", callback_data="menu:stats"),
-        InlineKeyboardButton(text="💾 Память", callback_data="menu:storage"),
-        InlineKeyboardButton(text="🎛 Настройки", callback_data="menu:settings"),
-    ]
-    rows = [row]
-    if is_admin:
-        rows.append([InlineKeyboardButton(text="👑 Админ-панель", callback_data="menu:admin")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📡 Статус", callback_data="menu:status"),
+                InlineKeyboardButton(text="📊 Статистика", callback_data="menu:stats"),
+            ],
+            [
+                InlineKeyboardButton(text="💾 Память", callback_data="menu:storage"),
+                InlineKeyboardButton(text="🎛 Настройки", callback_data="menu:settings"),
+            ],
+        ]
+    )
 
 
 def _commands_text(brand: str) -> str:
@@ -688,6 +693,7 @@ async def _send_start_screen(
         bot_username,
         is_admin=(user_id in config.admin_ids),
         web_url=resolve_web_url(config) if not config.web_no_auth else "",
+        source_url=config.source_url,
     )
     await bot.send_photo(
         chat_id=target_chat_id,

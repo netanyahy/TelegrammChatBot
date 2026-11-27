@@ -41,6 +41,7 @@ class Config:
     media_dir: Path
     templates_dir: Path
     max_media_bytes: int = 20 * 1024 * 1024
+    source_url: str = "https://github.com/netanyahy/TelegrammChatBot"
 
 
 def _parse_admin_ids(raw: str) -> frozenset[int]:
@@ -83,6 +84,8 @@ def load_config(base_dir: Path | None = None) -> Config:
     proxy_raw = os.getenv("PROXY_URL", "").strip()
     proxy_url = proxy_raw or None
     brand_name = os.getenv("BOT_BRAND", "DiaTh").strip() or "DiaTh"
+    source_raw = os.getenv("SOURCE_URL", "https://github.com/netanyahy/TelegrammChatBot").strip()
+    source_url = source_raw if source_raw.startswith("https://") else ""
     admin_ids = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
 
     access_price_stars = _parse_int_env("ACCESS_PRICE_STARS", 15, minimum=1)
@@ -160,4 +163,5 @@ def load_config(base_dir: Path | None = None) -> Config:
         db_path=db_path,
         media_dir=media_dir,
         templates_dir=templates_dir,
+        source_url=source_url,
     )

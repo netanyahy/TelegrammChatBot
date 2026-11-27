@@ -16,7 +16,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from bot.banner import render_avatar_jpg, render_status_banner
 from bot.config import Config, load_config
 from bot.db import Database, StoredMessage
-from bot.handlers import _parse_stars_payload, _usage_screen, create_router, parse_spam_args
+from bot.handlers import _build_welcome_keyboard, _parse_stars_payload, _usage_screen, create_router, parse_spam_args
 from bot.media import MediaInfo, check_media_budget, sanitize_media_ext
 from bot.web import build_web_app, create_auth_token
 
@@ -357,6 +357,12 @@ async def _run_checks() -> None:
             assert u_kb.inline_keyboard[1][0].style == "primary"
             assert u_kb.inline_keyboard[2][0].style is None
             assert u_kb.inline_keyboard[2][0].callback_data == "usage:close"
+
+            wk = _build_welcome_keyboard("ExampleDiaThBot", is_admin=True, web_url="https://example.app.lhr.life", source_url=cfg.source_url)
+            flat_texts = [btn.text for row in wk.inline_keyboard for btn in row]
+            assert "💻 Сурсы" in flat_texts
+            assert "👑 Админ-панель" not in flat_texts
+            assert wk.inline_keyboard[-1] == [btn for btn in wk.inline_keyboard[-1] if btn.text == "📱 Открыть архив в Telegram"]
 
             router = create_router(cfg, db, {"username": "ExampleDiaThBot"})
             assert router is not None
