@@ -177,8 +177,7 @@ class Database:
                 last_quota_warn_at INTEGER NOT NULL DEFAULT 0,
                 retention_until INTEGER NOT NULL DEFAULT 0,
                 last_retention_warn_at INTEGER NOT NULL DEFAULT 0,
-                token_version INTEGER NOT NULL DEFAULT 1,
-                terms_accepted_at INTEGER NOT NULL DEFAULT 0
+                token_version INTEGER NOT NULL DEFAULT 1
             );
 
             CREATE TABLE IF NOT EXISTS payment_charges (
@@ -238,10 +237,6 @@ class Database:
         if "token_version" not in us_cols:
             await self.conn.execute(
                 "ALTER TABLE user_storage ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1"
-            )
-        if "terms_accepted_at" not in us_cols:
-            await self.conn.execute(
-                "ALTER TABLE user_storage ADD COLUMN terms_accepted_at INTEGER NOT NULL DEFAULT 0"
             )
 
         async with self.conn.execute("PRAGMA table_info(storage_purchases)") as cur:
@@ -320,36 +315,6 @@ class Database:
                 return True
 
         return False
-
-    async def has_accepted_terms(self, user_id: int) -> bool:
-        """Return True if user_id has accepted the bot Terms of Use."""
-        if user_id <= 0:
-            return False
-        async with self.conn.execute(
-            "SELECT terms_accepted_at FROM user_storage WHERE user_id = ?",
-            (user_id,),
-        ) as cur:
-            row = await cur.fetchone()
-        return bool(row and int(row["terms_accepted_at"] or 0) > 0)
-
-    async def accept_terms(self, user_id: int) -> None:
-        """Record timestamp when user_id accepted the Terms of Use."""
-        if user_id <= 0:
-            return
-        now = int(time.time())
-        await self.conn.execute(
-            """
-            INSERT INTO user_storage (user_id, terms_accepted_at)
-            VALUES (?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                terms_accepted_at = CASE
-                    WHEN user_storage.terms_accepted_at > 0 THEN user_storage.terms_accepted_at
-                    ELSE excluded.terms_accepted_at
-                END
-            """,
-            (user_id, now),
-        )
-        await self.conn.commit()
 
     async def get_token_version(self, user_id: int) -> int:
         """Return active web token version for user_id (bumped on /logout or /deny)."""
