@@ -611,6 +611,39 @@ async def _send_web_link(bot: Bot, chat_id: int, user_id: int, config: Config) -
         await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML)
 
 
+def _build_terms_screen(config: Config) -> tuple[str, InlineKeyboardMarkup]:
+    brand = html.escape(config.brand_name)
+    text = (
+        f"📜 <b>Пользовательское соглашение {brand}</b>\n\n"
+        "<blockquote>"
+        "• Вы подтверждаете, что подключаете только свой аккаунт Telegram Business и соблюдаете правила Telegram и закон.\n"
+        "• Переписки и медиа хранятся на сервере в рамках вашей квоты ГБ и базового срока хранения "
+        f"(<b>{config.default_retention_days} дн.</b>).\n"
+        "• Данный проект является <b>Open Source</b> (исходный код открыт), однако сам сервис "
+        "<b>не полностью бесплатный</b> — ведь основателю всё-таки надо кушать бургеры 🍔 "
+        "и ездить на автобусе 🚌, а также оплачивать сервер."
+        "</blockquote>\n\n"
+        "Нажимая <b>«✅ Принимаю условия»</b>, вы соглашаетесь с правилами работы бота."
+    )
+    second_row: list[InlineKeyboardButton] = []
+    if config.source_url.startswith("https://"):
+        second_row.append(InlineKeyboardButton(text="💻 Сурсы", url=config.source_url))
+    second_row.append(InlineKeyboardButton(text="❌ Отказаться", callback_data="terms:decline"))
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Принимаю условия",
+                    style="success",
+                    callback_data="terms:accept",
+                )
+            ],
+            second_row,
+        ]
+    )
+    return text, kb
+
+
 async def _send_start_screen(
     target_chat_id: int,
     user_id: int,
@@ -620,6 +653,16 @@ async def _send_start_screen(
     db: Database,
     bot_username: str,
 ) -> None:
+    if not await db.has_accepted_terms(user_id):
+        t_text, t_kb = _build_terms_screen(config)
+        await bot.send_message(
+            chat_id=target_chat_id,
+            text=t_text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=t_kb,
+        )
+        return
+
     has_access = await db.has_access(user_id, username, config.admin_ids)
     brand = html.escape(config.brand_name)
 
@@ -712,6 +755,15 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
         user = message.from_user
         uid = user.id if user else 0
         uname = user.username if user else None
+        if not await db.has_accepted_terms(uid):
+            t_text, t_kb = _build_terms_screen(config)
+            await bot.send_message(
+                chat_id=message.chat.id,
+                text=t_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=t_kb,
+            )
+            return False
         if await db.has_access(uid, uname, config.admin_ids):
             return True
         await bot.send_message(
@@ -738,6 +790,46 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
             db=db,
             bot_username=bot_username_ref.get("username", ""),
         )
+
+    @router.callback_query(F.data.startswith("terms:"))
+    async def cb_terms(callback: CallbackQuery, bot: Bot) -> None:
+        if callback.from_user is None or callback.data is None or callback.message is None:
+            return
+        action = callback.data.split(":", 1)[1]
+        uid = callback.from_user.id
+        if action == "accept":
+            await db.accept_terms(uid)
+            if isinstance(callback.message, Message):
+                try:
+                    await callback.message.delete()
+                except Exception:
+                    pass
+            await callback.answer("Соглашение принято!")
+            await _send_start_screen(
+                target_chat_id=callback.message.chat.id,
+                user_id=uid,
+                username=callback.from_user.username,
+                bot=bot,
+                config=config,
+                db=db,
+                bot_username=bot_username_ref.get("username", ""),
+            )
+            return
+
+        if action == "decline":
+            kb_rows = []
+            if config.source_url.startswith("https://"):
+                kb_rows.append([InlineKeyboardButton(text="💻 Сурсы", url=config.source_url)])
+            if isinstance(callback.message, Message):
+                try:
+                    await callback.message.edit_text(
+                        "❌ Для использования бота необходимо принять пользовательское соглашение.\n"
+                        "Нажмите /start, чтобы открыть его снова, или разверните исходники самостоятельно.",
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows) if kb_rows else None,
+                    )
+                except Exception:
+                    pass
+            await callback.answer("Соглашение не принято")
 
     @router.callback_query(F.data == "buy:stars")
     async def cb_buy_stars(callback: CallbackQuery, bot: Bot) -> None:
