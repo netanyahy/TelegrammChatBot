@@ -758,7 +758,8 @@ class Database:
                 COALESCE(SUM(CASE WHEN m.local_path IS NOT NULL AND m.local_path != '' THEN m.media_bytes ELSE 0 END), 0) AS used_bytes,
                 COALESCE(SUM(CASE WHEN m.local_path IS NOT NULL AND m.local_path != '' AND m.deleted = 0 AND m.has_protected_content = 0 THEN m.media_bytes ELSE 0 END), 0) AS normal_bytes,
                 COALESCE(SUM(CASE WHEN m.local_path IS NOT NULL AND m.local_path != '' AND (m.deleted = 1 OR m.has_protected_content = 1) THEN m.media_bytes ELSE 0 END), 0) AS important_bytes,
-                COALESCE(SUM(CASE WHEN m.local_path IS NOT NULL AND m.local_path != '' THEN 1 ELSE 0 END), 0) AS files_count
+                COALESCE(SUM(CASE WHEN m.local_path IS NOT NULL AND m.local_path != '' THEN 1 ELSE 0 END), 0) AS files_count,
+                COALESCE(MIN(m.message_date), 0) AS oldest_date
             FROM messages m
             JOIN business_connections bc
               ON bc.connection_id = m.business_connection_id
@@ -772,6 +773,7 @@ class Database:
         normal_bytes = int(u_row["normal_bytes"] or 0) if u_row else 0
         important_bytes = int(u_row["important_bytes"] or 0) if u_row else 0
         files_count = int(u_row["files_count"] or 0) if u_row else 0
+        oldest_message_date = int(u_row["oldest_date"] or 0) if u_row else 0
 
         quota_bytes = 0 if is_unlimited else max(0, base_bytes + extra_bytes)
         remaining_bytes = 0 if is_unlimited else max(0, quota_bytes - used_bytes)
@@ -814,6 +816,7 @@ class Database:
             "is_retention_unlimited": is_retention_unlimited,
             "can_extend_retention": can_extend_retention,
             "expiring_soon_count": expiring_soon_count,
+            "oldest_message_date": oldest_message_date,
         }
 
     async def extend_retention(

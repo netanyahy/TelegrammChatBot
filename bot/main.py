@@ -89,6 +89,7 @@ async def _sync_bot_profile(bot: Bot, config: Config) -> None:
         BotCommand(command="command", description="Список команд DiaTh"),
         BotCommand(command="status", description="Статус Telegram Business"),
         BotCommand(command="stats", description="Статистика диалогов"),
+        BotCommand(command="usage", description="Использование ГБ и дни до удаления"),
         BotCommand(command="storage", description="Хранилище и покупка +1 ГБ"),
         BotCommand(command="settings", description="Настройки перехвата"),
     ]

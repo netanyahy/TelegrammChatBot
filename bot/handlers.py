@@ -243,6 +243,7 @@ def _commands_text(brand: str) -> str:
         "/web — Веб-панель со всеми чатами и удалёнками\n"
         "/status — Состояние подключения Telegram Business\n"
         "/stats — Сводка по перехваченным событиям\n"
+        "/usage — Использование ГБ и дни до удаления\n"
         "/storage — Занятое место и покупка +1 ГБ\n"
         "/settings — Переключатели логов и автосейва\n"
         "/command — Справка по командам"
@@ -399,6 +400,91 @@ async def _storage_screen(
         ]
     )
     return text, InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+async def _usage_screen(
+    db: Database,
+    user_id: int,
+    config: Config,
+) -> tuple[str, InlineKeyboardMarkup]:
+    import time as _time
+    now = int(_time.time())
+    is_admin = user_id in config.admin_ids
+    is_unlimited = is_admin and config.admin_unlimited_storage
+    is_ret_unlimited = is_admin and config.admin_unlimited_retention
+    st = await db.get_storage_status(
+        user_id,
+        config.base_storage_bytes,
+        is_unlimited=is_unlimited,
+        retention_days=config.default_retention_days,
+        retention_month_days=config.retention_month_days,
+        retention_max_months=config.retention_max_months,
+        is_retention_unlimited=is_ret_unlimited,
+    )
+
+    used_str = _fmt_bytes(st["used_bytes"])
+    if is_unlimited:
+        gb_line = f"💾 Использовано: <b>{used_str}</b> (♾️ Анлим для админа)"
+        bar_line = "🛡 Сервер под защитой резерва диска"
+    else:
+        quota_str = _fmt_bytes(st["quota_bytes"])
+        rem_str = _fmt_bytes(st["remaining_bytes"])
+        bar = _progress_bar(st["percent"])
+        gb_line = f"💾 Использовано: <b>{used_str}</b> / <b>{quota_str}</b> ({st['percent']}%)"
+        bar_line = f"<code>[{bar}]</code> · свободно <b>{rem_str}</b>"
+
+    if is_ret_unlimited:
+        days_line = "⏳ Дни до удаления: <b>♾️ Анлим (Админ)</b>"
+    elif st["retention_active"]:
+        until_dt = _format_dt(st["retention_until"]).split()[0]
+        rem_days = max(1, (st["retention_until"] - now + 86399) // 86400)
+        days_line = f"⏳ Защита от удаления: до <b>{until_dt}</b> (осталось <b>{rem_days} дн.</b>)"
+    else:
+        oldest_ts = st.get("oldest_message_date", 0)
+        if oldest_ts > 0:
+            expire_at = oldest_ts + config.default_retention_days * 86400
+            days_left = max(0, (expire_at - now + 86399) // 86400)
+            days_line = (
+                f"⏳ До удаления старых записей: <b>{days_left} дн.</b> "
+                f"(срок {config.default_retention_days} дн.)"
+            )
+        else:
+            days_line = f"⏳ Срок хранения: <b>{config.default_retention_days} дн.</b> (архив пока пуст)"
+
+    text = (
+        f"📦 <b>Использование {html.escape(config.brand_name)}</b>\n\n"
+        "<blockquote>"
+        f"{gb_line}\n"
+        f"{bar_line}\n"
+        f"{days_line}"
+        "</blockquote>"
+    )
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"➕ Пополнить +1 ГБ · {config.storage_pack_1gb_stars} ⭐️",
+                    style="success",
+                    callback_data="buy_storage:1",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"⏳ Пополнить дни (+1 мес · {config.retention_month_stars} ⭐️)",
+                    style="primary",
+                    callback_data="buy_retention:1",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✖️ Закрыть",
+                    callback_data="usage:close",
+                )
+            ],
+        ]
+    )
+    return text, kb
 
 
 async def _admin_panel(
@@ -682,6 +768,9 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
         uid = callback.from_user.id
         if not await db.has_access(uid, callback.from_user.username, config.admin_ids):
             await callback.answer("Сначала активируйте доступ к боту", show_alert=True)
+            return
+        if (uid in config.admin_ids) and config.admin_unlimited_storage:
+            await callback.answer("Для администратора уже действует безлимит ГБ.", show_alert=True)
             return
 
         free_disk = shutil.disk_usage(config.media_dir).free
@@ -1059,6 +1148,26 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
         uid = message.from_user.id if message.from_user else 0
         text, markup = await _storage_screen(db, uid, config)
         await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+    @router.message(Command("usage"), F.chat.type == "private")
+    async def cmd_usage(message: Message, bot: Bot) -> None:
+        if not await _require_access(message, bot):
+            return
+        uid = message.from_user.id if message.from_user else 0
+        text, markup = await _usage_screen(db, uid, config)
+        await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+    @router.callback_query(F.data == "usage:close")
+    async def cb_usage_close(callback: CallbackQuery) -> None:
+        if callback.message and isinstance(callback.message, Message):
+            try:
+                await callback.message.delete()
+            except Exception:
+                try:
+                    await callback.message.edit_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+        await callback.answer()
 
     @router.message(Command("addgb"), F.chat.type == "private")
     async def cmd_addgb(message: Message) -> None:
