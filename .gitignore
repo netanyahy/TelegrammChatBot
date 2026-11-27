@@ -1,0 +1,28 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Runtime data, SQLite DB, cached media & generated banners
+data/
+media/
+templates/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+
+# Logs & keys
+logs/
+*.log
+*.pem
+*.key
+sing-box.json*
+
+# Python / OS artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
