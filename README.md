@@ -2,6 +2,8 @@
 
 Self-hosted Telegram Business бот и веб-панель (Telegram Mini App в стиле Liquid Glass) для перехвата удалённых и изменённых сообщений, сохранения одноразовых медиа, с квотами хранилища и оплатой через Telegram Stars.
 
+> 🤖 **Живой пример бота:** [@DiaThGuardBot](https://t.me/DiaThGuardBot)
+
 ## Возможности
 - Перехват удалённых сообщений, истории правок («Было → Стало») и одноразовых/защищённых медиафайлов в Telegram Business.
 - Команды в чатах: `.save`, `.info`, `.stats`, `.spam`.
