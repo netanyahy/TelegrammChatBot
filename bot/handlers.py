@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
-import shutil
 import logging
+import re
+import shutil
+import time
 from datetime import datetime
+from pathlib import Path
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BusinessConnection,
@@ -37,6 +41,10 @@ from .web import create_auth_token, resolve_web_url
 logger = logging.getLogger(__name__)
 
 MAX_SPAM_COUNT = 20
+_MAX_MUTE_DAYS = 3650
+_ANTIMUTE_NOTICE_COOLDOWN_SEC = 60.0
+_antimute_notice_ts: dict[tuple[str, int], float] = {}
+_MUTE_DUR_RE = re.compile(r"^(\d+)\s*([dhmдчм])?$", re.IGNORECASE)
 
 MEDIA_LABELS: dict[str, str] = {
     "text": "💬 Текст",
@@ -84,6 +92,85 @@ def parse_spam_args(raw_text: str, reply_text: str | None = None) -> tuple[int, 
     if not body:
         return None
     return count, body[:4096]
+
+
+def parse_mute_args(raw_text: str) -> tuple[bool, int | None, str | None] | None:
+    """Parse '.mute [duration]' or '.mutea [duration]' into (strong, seconds, label)."""
+    parts = raw_text.strip().split()
+    if not parts:
+        return None
+    cmd = parts[0].lower()
+    if cmd not in {".mute", ".mutea"}:
+        return None
+    strong = cmd == ".mutea"
+    if len(parts) == 1:
+        return strong, None, None
+    if len(parts) > 2:
+        return None
+    m = _MUTE_DUR_RE.match(parts[1])
+    if not m:
+        return None
+    val = int(m.group(1))
+    unit = (m.group(2) or "d").lower()
+    if val <= 0:
+        return None
+    if unit in {"d", "д"}:
+        if val > _MAX_MUTE_DAYS:
+            return None
+        return strong, val * 86400, f"{val} дн."
+    if unit in {"h", "ч"}:
+        if val > _MAX_MUTE_DAYS * 24:
+            return None
+        return strong, val * 3600, f"{val} ч."
+    if unit in {"m", "м"}:
+        if val > _MAX_MUTE_DAYS * 24 * 60:
+            return None
+        return strong, val * 60, f"{val} мин."
+    return None
+
+
+def _conn_hash(conn_id: str) -> str:
+    return hashlib.sha256(conn_id.encode("utf-8")).hexdigest()[:8]
+
+
+def _build_unmute_keyboard(owner_user_id: int, chat_id: int, conn_id: str) -> InlineKeyboardMarkup:
+    cb = f"unmute:{owner_user_id}:{chat_id}:{_conn_hash(conn_id)}"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔇 Размутить",
+                    style="danger",
+                    callback_data=cb,
+                )
+            ]
+        ]
+    )
+
+
+def _build_mute_notice_html(
+    strong: bool, duration_label: str | None, expires_at: int | None
+) -> str:
+    if strong:
+        if duration_label and expires_at is not None:
+            return (
+                f"🛡 <b>Ваш собеседник в усиленном муте на {duration_label}.</b>\n"
+                f"До {_format_dt(expires_at)} он не сможет писать (включая Анти Мут и правки), "
+                "бот будет удалять его сообщения."
+            )
+        return (
+            "🛡 <b>Ваш собеседник в усиленном муте бессрочно.</b>\n"
+            "Он больше не сможет писать (включая Анти Мут и правки), бот будет удалять его сообщения."
+        )
+    if duration_label and expires_at is not None:
+        return (
+            f"🔇 <b>Ваш собеседник в муте на {duration_label}.</b>\n"
+            f"До {_format_dt(expires_at)} бот будет удалять его сообщения."
+        )
+    return (
+        "🔇 <b>Ваш собеседник в муте бессрочно.</b>\n"
+        "Он больше не сможет писать, бот будет удалять его сообщения."
+    )
 
 
 def _format_user(user: User | None, fallback_name: str = "Неизвестный") -> tuple[str, str | None]:
@@ -208,6 +295,12 @@ def _build_settings_keyboard(s: UserSettings) -> InlineKeyboardMarkup:
                 )
             ],
             [
+                InlineKeyboardButton(
+                    text=f"{mark(s.antimute_enabled)} 🔴 Анти Мут (внутри DiaTh)",
+                    callback_data="toggle:antimute_enabled",
+                )
+            ],
+            [
                 InlineKeyboardButton(text="📊 Статистика", callback_data="menu:stats"),
                 InlineKeyboardButton(text="⌘ Команды", callback_data="menu:commands"),
             ],
@@ -248,7 +341,11 @@ def _commands_text(brand: str) -> str:
         "<code>.save</code> <i>(ответом на сообщение)</i> — мгновенно переслать фото, видео, кружок или одноразовое медиа сюда\n"
         "<code>.info</code> — отправить карточку собеседника и Chat ID\n"
         "<code>.stats</code> — статистика переписки по конкретному диалогу\n"
-        "<code>.spam &lt;N&gt; &lt;текст&gt;</code> — отправить сообщение N раз (до 20)"
+        "<code>.spam &lt;N&gt; &lt;текст&gt;</code> — отправить сообщение N раз (до 20)\n"
+        "<code>.mute</code> / <code>.mute &lt;дни|12h|30m&gt;</code> — мут собеседника (удаление входящих) с кнопкой «Размутить»\n"
+        "<code>.mutea</code> / <code>.mutea &lt;дни&gt;</code> — усиленный мут (бьёт через Анти Мут и удаляет правки)\n"
+        "<code>.unmute</code> — снять мут с собеседника\n"
+        "<code>.amute</code> — вкл/выкл режим Анти Мут (защита от обычного <code>.mute</code> внутри DiaTh)"
         "</blockquote>"
     )
 
@@ -265,10 +362,12 @@ async def _status_text(db: Database, user_id: int) -> str:
     for c in conns:
         state = "🟢 Активен" if c.is_enabled else "🔴 Отключён"
         reply_perm = "разрешены" if c.can_reply else "запрещены"
+        del_perm = "разрешено" if c.can_delete_all_messages else "не подтверждено"
         lines.append(
             f"<blockquote>{state}\n"
             f"ID: <code>{html.escape(c.connection_id)}</code>\n"
-            f"Ответы в чатах: <b>{reply_perm}</b></blockquote>"
+            f"Ответы в чатах: <b>{reply_perm}</b>\n"
+            f"Удаление сообщений: <b>{del_perm}</b></blockquote>"
         )
     return "\n".join(lines)
 
@@ -897,11 +996,57 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
             )
         await callback.answer("Сохранено")
 
+    @router.callback_query(F.data.startswith("unmute:"))
+    async def cb_unmute(callback: CallbackQuery, bot: Bot) -> None:
+        if callback.from_user is None or callback.data is None:
+            return
+        parts = callback.data.split(":", 3)
+        if len(parts) != 4:
+            await callback.answer("Некорректные данные", show_alert=True)
+            return
+        owner_uid = _parse_int(parts[1])
+        chat_id = _parse_int(parts[2])
+        conn_hash = parts[3]
+        if owner_uid is None or chat_id is None or not conn_hash:
+            await callback.answer("Некорректные данные", show_alert=True)
+            return
+        if callback.from_user.id != owner_uid:
+            await callback.answer(
+                "⛔ Снять мут может только владелец аккаунта.", show_alert=True
+            )
+            return
+
+        conns = await db.get_user_connections(owner_uid)
+        target_conn = next((c for c in conns if _conn_hash(c.connection_id) == conn_hash), None)
+        if target_conn is None:
+            await callback.answer("Подключение не найдено", show_alert=True)
+            return
+
+        removed = await db.clear_mute(target_conn.connection_id, chat_id)
+        done_text = "🔊 <b>Собеседник размучен.</b>" if removed else "ℹ️ <b>Мут уже был снят.</b>"
+        if callback.message and isinstance(callback.message, Message):
+            msg_conn_id = getattr(callback.message, "business_connection_id", None)
+            try:
+                await bot.edit_message_text(
+                    text=done_text,
+                    business_connection_id=msg_conn_id or None,
+                    chat_id=callback.message.chat.id,
+                    message_id=callback.message.message_id,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=None,
+                )
+            except Exception as exc:
+                logger.debug("Could not edit unmute message %s: %s", callback.message.message_id, exc)
+        await callback.answer("🔊 Собеседник размучен")
+
     @router.business_connection()
     async def on_business_connection(event: BusinessConnection, bot: Bot) -> None:
         can_reply = bool(
             event.can_reply
             or (event.rights and getattr(event.rights, "can_reply", False))
+        )
+        can_delete_all = bool(
+            event.rights and getattr(event.rights, "can_delete_all_messages", False)
         )
         await db.upsert_connection(
             connection_id=event.id,
@@ -909,6 +1054,7 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
             user_chat_id=event.user_chat_id,
             is_enabled=event.is_enabled,
             can_reply=can_reply,
+            can_delete_all_messages=can_delete_all,
         )
 
         has_access = await db.has_access(event.user.id, event.user.username, config.admin_ids)
@@ -958,11 +1104,48 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
 
         if is_outgoing and text:
             cmd = text.strip().split()[0].lower()
-            if cmd in {".save", ".info", ".stats", ".spam"}:
+            if cmd in {".save", ".info", ".stats", ".spam", ".mute", ".mutea", ".unmute", ".amute"}:
                 await _handle_owner_dot_command(
                     bot, db, config, conn.user_chat_id, conn_id, message, cmd, conn.can_reply
                 )
                 return
+
+        if not is_outgoing:
+            mute = await db.get_active_mute(conn_id, message.chat.id)
+            if mute is not None:
+                peer_uid = message.from_user.id if message.from_user else message.chat.id
+                blocked_by_antimute = False
+                if not mute.strong and peer_uid > 0:
+                    blocked_by_antimute = await db.is_antimute_enabled(peer_uid)
+
+                if blocked_by_antimute:
+                    now_mono = time.monotonic()
+                    notice_key = (conn_id, message.chat.id)
+                    if now_mono - _antimute_notice_ts.get(notice_key, 0.0) >= _ANTIMUTE_NOTICE_COOLDOWN_SEC:
+                        _antimute_notice_ts[notice_key] = now_mono
+                        peer_conns = await db.get_user_connections(peer_uid)
+                        peer_conn = next((c for c in peer_conns if c.is_enabled and c.can_reply), None)
+                        if peer_conn is not None:
+                            try:
+                                await bot.send_message(
+                                    chat_id=conn.user_id,
+                                    text="🔴 Режим Анти Мут работает",
+                                    business_connection_id=peer_conn.connection_id,
+                                    parse_mode=None,
+                                )
+                            except Exception as exc:
+                                logger.debug("Could not send antimute notice: %s", exc)
+                else:
+                    try:
+                        await bot.delete_business_messages(conn_id, [message.message_id])
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed deleting muted message %s in chat %s: %s",
+                            message.message_id,
+                            message.chat.id,
+                            exc,
+                        )
+                    return
 
         media_info = extract_media_info(message)
         is_sticker_skip = media_info.media_type == "sticker" and not config.cache_stickers
@@ -1071,6 +1254,14 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
 
         settings = await db.get_settings(conn.user_id)
         is_outgoing = bool(message.from_user and message.from_user.id == conn.user_id)
+        if not is_outgoing:
+            mute = await db.get_active_mute(conn_id, message.chat.id)
+            if mute is not None and mute.strong:
+                try:
+                    await bot.delete_business_messages(conn_id, [message.message_id])
+                except Exception as exc:
+                    logger.warning("Failed deleting strong-muted edited msg %s: %s", message.message_id, exc)
+                return
         if settings.ignore_own_actions and is_outgoing:
             return
 
@@ -1160,7 +1351,7 @@ async def _handle_owner_dot_command(
     cmd: str,
     can_reply: bool = True,
 ) -> None:
-    """Process owner dot-commands (.save, .info, .stats, .spam) inside a business dialog."""
+    """Process owner dot-commands (.save, .info, .stats, .spam, .mute, .mutea, .unmute, .amute)."""
     if cmd == ".save":
         target = message.reply_to_message
         if target is None:
@@ -1290,3 +1481,118 @@ async def _handle_owner_dot_command(
                     return
             if idx + 1 < count:
                 await asyncio.sleep(0.35)
+
+    elif cmd in {".mute", ".mutea"}:
+        parsed_mute = parse_mute_args(message.text or message.caption or "")
+        if parsed_mute is None:
+            await bot.send_message(
+                owner_chat_id,
+                "ℹ️ Формат: <code>.mute</code> (навсегда) или <code>.mute 7</code> (на 7 дней, либо <code>12h</code> / <code>30m</code>). Аналогично <code>.mutea</code>.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        strong, dur_sec, dur_label = parsed_mute
+        try:
+            await bot.delete_business_messages(conn_id, [message.message_id])
+        except (TelegramBadRequest, TelegramForbiddenError) as exc:
+            err_l = str(exc).lower()
+            if any(tok in err_l for tok in ("right", "forbidden", "permission", "delete")):
+                await bot.send_message(
+                    owner_chat_id,
+                    "⚠️ У бота нет права удалять сообщения в бизнес-чатах. Включите разрешение <b>Удаление сообщений</b> в <b>Настройки → Telegram Business → Чат-боты</b>.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+        except Exception:
+            pass
+
+        conn = await db.get_connection(conn_id)
+        if conn is None:
+            return
+        expires_at = (int(time.time()) + dur_sec) if dur_sec is not None else None
+        await db.set_mute(
+            connection_id=conn_id,
+            chat_id=message.chat.id,
+            owner_user_id=conn.user_id,
+            strong=strong,
+            expires_at=expires_at,
+        )
+        _antimute_notice_ts.pop((conn_id, message.chat.id), None)
+
+        notice_html = _build_mute_notice_html(strong, dur_label, expires_at)
+        unmute_kb = _build_unmute_keyboard(conn.user_id, message.chat.id, conn_id)
+        if can_reply:
+            try:
+                await bot.send_message(
+                    chat_id=message.chat.id,
+                    text=notice_html,
+                    business_connection_id=conn_id,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=unmute_kb,
+                )
+                return
+            except Exception as exc:
+                logger.warning("Failed sending mute notice in business chat %s: %s", message.chat.id, exc)
+
+        await bot.send_message(
+            chat_id=owner_chat_id,
+            text=f"{notice_html}\n\n💬 Диалог: {html.escape(_format_chat_title(message))}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=unmute_kb,
+        )
+
+    elif cmd == ".unmute":
+        try:
+            await bot.delete_business_messages(conn_id, [message.message_id])
+        except Exception:
+            pass
+        removed = await db.clear_mute(conn_id, message.chat.id)
+        _antimute_notice_ts.pop((conn_id, message.chat.id), None)
+        if not removed:
+            await bot.send_message(
+                owner_chat_id,
+                "ℹ️ Этот диалог не находится в муте.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        if can_reply:
+            try:
+                await bot.send_message(
+                    chat_id=message.chat.id,
+                    text="🔊 <b>Собеседник размучен.</b>",
+                    business_connection_id=conn_id,
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            except Exception as exc:
+                logger.warning("Failed sending unmute notice in business chat %s: %s", message.chat.id, exc)
+        await bot.send_message(
+            owner_chat_id,
+            f"🔊 Собеседник в диалоге {html.escape(_format_chat_title(message))} размучен.",
+            parse_mode=ParseMode.HTML,
+        )
+
+    elif cmd == ".amute":
+        try:
+            await bot.delete_business_messages(conn_id, [message.message_id])
+        except Exception:
+            pass
+        conn = await db.get_connection(conn_id)
+        if conn is None:
+            return
+        settings = await db.toggle_setting(conn.user_id, "antimute_enabled")
+        if settings.antimute_enabled:
+            await bot.send_message(
+                owner_chat_id,
+                "🔴 <b>Режим Анти Мут включён.</b>\n"
+                "<blockquote>Внутри DiaTh обычная команда <code>.mute</code> от других пользователей не будет удалять ваши сообщения. "
+                "Против усиленного <code>.mutea</code> или сторонних ботов Анти Мут не действует.</blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            await bot.send_message(
+                owner_chat_id,
+                "⚪️ <b>Режим Анти Мут выключен.</b>",
+                parse_mode=ParseMode.HTML,
+            )

@@ -18,9 +18,11 @@ from bot.banner import render_avatar_jpg, render_status_banner
 from bot.config import Config
 from bot.db import Database, StoredMessage
 from bot.handlers import (
+    _build_unmute_keyboard,
     _build_welcome_keyboard,
     _parse_stars_payload,
     create_router,
+    parse_mute_args,
     parse_spam_args,
 )
 from bot.media import MediaInfo, check_media_budget, sanitize_media_ext
@@ -279,6 +281,134 @@ async def _run_checks() -> None:
             router = create_router(cfg, db, {"username": "ExampleDiaThBot"})
             assert router is not None
             assert parse_spam_args(".spam 5 привет мир") == (5, "привет мир")
+            assert parse_mute_args(".mute") == (False, None, None)
+            assert parse_mute_args(".mutea") == (True, None, None)
+            assert parse_mute_args(".mute 5") == (False, 5 * 86400, "5 дн.")
+            assert parse_mute_args(".mute 12h") == (False, 12 * 3600, "12 ч.")
+            assert parse_mute_args(".mutea 30m") == (True, 30 * 60, "30 мин.")
+            assert parse_mute_args(".mute 0") is None
+            assert parse_mute_args(".mute abc") is None
+
+            ukb = _build_unmute_keyboard(333, 202, "conn_very_long_business_connection_identifier_1234567890")
+            ubtn = ukb.inline_keyboard[0][0]
+            assert ubtn.style == "danger"
+            assert ubtn.callback_data and len(ubtn.callback_data.encode("utf-8")) <= 64
+
+            await db.upsert_connection("conn_mute_test", 333, 333, True, True, can_delete_all_messages=True)
+            c_rec = await db.get_connection("conn_mute_test")
+            assert c_rec is not None and c_rec.can_delete_all_messages is True
+
+            await db.set_mute("conn_mute_test", 555, 333, strong=False, expires_at=int(time.time()) + 3600)
+            m_rec = await db.get_active_mute("conn_mute_test", 555)
+            assert m_rec is not None and m_rec.strong is False
+
+            await db.set_mute("conn_mute_test", 556, 333, strong=True, expires_at=int(time.time()) - 5)
+            assert await db.get_active_mute("conn_mute_test", 556) is None
+
+            assert await db.is_antimute_enabled(777) is False
+            toggled = await db.toggle_setting(777, "antimute_enabled")
+            assert toggled.antimute_enabled is True
+            assert await db.is_antimute_enabled(777) is True
+            assert await db.clear_mute("conn_mute_test", 555) is True
+            assert await db.clear_mute("conn_mute_test", 555) is False
+
+            # End-to-end handler flow for .mute / .amute / .mutea / Размутить button
+            class _FakeMuteBot:
+                def __init__(self) -> None:
+                    self.deleted: list[tuple[str, list[int]]] = []
+                    self.sent: list[dict] = []
+                    self.edited: list[dict] = []
+
+                async def delete_business_messages(self, business_connection_id: str, message_ids: list[int]) -> bool:
+                    self.deleted.append((business_connection_id, list(message_ids)))
+                    return True
+
+                async def send_message(self, chat_id: int, text: str, **kwargs) -> SimpleNamespace:
+                    self.sent.append({"chat_id": chat_id, "text": text, **kwargs})
+                    return SimpleNamespace(message_id=900 + len(self.sent))
+
+                async def edit_message_text(self, text: str, **kwargs) -> bool:
+                    self.edited.append({"text": text, **kwargs})
+                    return True
+
+            await db.grant_user_access(user_id=777, username="peeruser", source="manual")
+            await db.upsert_connection("conn_peer", 777, 777, True, True, can_delete_all_messages=True)
+            fake_bot = _FakeMuteBot()
+            bm_handler = next(h.callback for h in router.business_message.handlers)
+            ebm_handler = next(h.callback for h in router.edited_business_message.handlers)
+            unmute_cb_handler = router.callback_query.handlers[-1].callback
+
+            from datetime import datetime as _dt
+            now_dt = _dt.fromtimestamp(int(time.time()))
+
+            def _fake_msg(conn: str, chat_id: int, mid: int, uid: int, uname: str, msg_text: str) -> SimpleNamespace:
+                return SimpleNamespace(
+                    business_connection_id=conn,
+                    chat=SimpleNamespace(id=chat_id, title=None, first_name="Peer", last_name=None, username=uname),
+                    message_id=mid,
+                    from_user=SimpleNamespace(id=uid, first_name=uname, last_name=None, username=uname),
+                    text=msg_text,
+                    caption=None,
+                    reply_to_message=None,
+                    has_protected_content=False,
+                    edit_date=now_dt,
+                    date=now_dt,
+                    photo=None,
+                    video=None,
+                    video_note=None,
+                    voice=None,
+                    audio=None,
+                    animation=None,
+                    document=None,
+                    sticker=None,
+                )
+
+            # 1) Owner sends .mute in chat 777 -> command deleted, card with Размутить posted
+            await bm_handler(_fake_msg("conn_mute_test", 777, 101, 333, "buyer", ".mute"), fake_bot)
+            assert ("conn_mute_test", [101]) in fake_bot.deleted
+            assert any("в муте бессрочно" in s["text"] and s.get("reply_markup") for s in fake_bot.sent)
+
+            # 2) Peer 777 sends message while antimute is ON -> NOT deleted, notice sent
+            await bm_handler(_fake_msg("conn_mute_test", 777, 102, 777, "peeruser", "проверка антимута"), fake_bot)
+            assert ("conn_mute_test", [102]) not in fake_bot.deleted
+            assert any("Режим Анти Мут работает" in s["text"] and s["chat_id"] == 333 for s in fake_bot.sent)
+
+            # 3) Owner sends .mutea -> strong mute overrides antimute on both new & edited messages
+            await bm_handler(_fake_msg("conn_mute_test", 777, 103, 333, "buyer", ".mutea"), fake_bot)
+            await bm_handler(_fake_msg("conn_mute_test", 777, 104, 777, "peeruser", "спам под mutea"), fake_bot)
+            assert ("conn_mute_test", [104]) in fake_bot.deleted
+            await ebm_handler(_fake_msg("conn_mute_test", 777, 105, 777, "peeruser", "правка под mutea"), fake_bot)
+            assert ("conn_mute_test", [105]) in fake_bot.deleted
+
+            # 4) Unmute button rejects non-owner (777) and succeeds for owner (333)
+            unmute_cb_data = _build_unmute_keyboard(333, 777, "conn_mute_test").inline_keyboard[0][0].callback_data
+            cb_alerts: list[str] = []
+
+            async def _fake_cb_answer(text: str = "", show_alert: bool = False) -> None:
+                cb_alerts.append(f"{show_alert}:{text}")
+
+            await unmute_cb_handler(
+                SimpleNamespace(
+                    from_user=SimpleNamespace(id=777, username="peeruser"),
+                    data=unmute_cb_data,
+                    message=None,
+                    answer=_fake_cb_answer,
+                ),
+                fake_bot,
+            )
+            assert await db.get_active_mute("conn_mute_test", 777) is not None
+            assert cb_alerts[-1].startswith("True:")
+
+            await unmute_cb_handler(
+                SimpleNamespace(
+                    from_user=SimpleNamespace(id=333, username="buyer"),
+                    data=unmute_cb_data,
+                    message=None,
+                    answer=_fake_cb_answer,
+                ),
+                fake_bot,
+            )
+            assert await db.get_active_mute("conn_mute_test", 777) is None
         finally:
             await db.close()
 

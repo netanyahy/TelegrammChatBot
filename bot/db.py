@@ -20,6 +20,7 @@ class ConnectionRecord:
     user_chat_id: int
     is_enabled: bool
     can_reply: bool
+    can_delete_all_messages: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +32,19 @@ class UserSettings:
     notify_edited: bool = True
     auto_save_protected: bool = True
     ignore_own_actions: bool = False
+    antimute_enabled: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class MuteRecord:
+    """Per-connection per-chat mute rule for incoming business messages."""
+
+    business_connection_id: str
+    chat_id: int
+    owner_user_id: int
+    strong: bool = False
+    expires_at: int | None = None
+    created_at: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +136,7 @@ class Database:
                 user_chat_id INTEGER NOT NULL,
                 is_enabled INTEGER NOT NULL,
                 can_reply INTEGER NOT NULL DEFAULT 0,
+                can_delete_all_messages INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
             );
 
@@ -130,7 +145,18 @@ class Database:
                 notify_deleted INTEGER NOT NULL DEFAULT 1,
                 notify_edited INTEGER NOT NULL DEFAULT 1,
                 auto_save_protected INTEGER NOT NULL DEFAULT 1,
-                ignore_own_actions INTEGER NOT NULL DEFAULT 0
+                ignore_own_actions INTEGER NOT NULL DEFAULT 0,
+                antimute_enabled INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS business_mutes (
+                business_connection_id TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                owner_user_id INTEGER NOT NULL,
+                strong INTEGER NOT NULL DEFAULT 0,
+                expires_at INTEGER,
+                created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
+                PRIMARY KEY (business_connection_id, chat_id)
             );
 
             CREATE TABLE IF NOT EXISTS allowed_users (
@@ -217,6 +243,20 @@ class Database:
                 ON message_edits (business_connection_id, chat_id, message_id, edited_at);
             """
         )
+        async with self.conn.execute("PRAGMA table_info(business_connections)") as cur:
+            bc_cols = {row["name"] for row in await cur.fetchall()}
+        if "can_delete_all_messages" not in bc_cols:
+            await self.conn.execute(
+                "ALTER TABLE business_connections ADD COLUMN can_delete_all_messages INTEGER NOT NULL DEFAULT 0"
+            )
+
+        async with self.conn.execute("PRAGMA table_info(user_settings)") as cur:
+            uset_cols = {row["name"] for row in await cur.fetchall()}
+        if "antimute_enabled" not in uset_cols:
+            await self.conn.execute(
+                "ALTER TABLE user_settings ADD COLUMN antimute_enabled INTEGER NOT NULL DEFAULT 0"
+            )
+
         async with self.conn.execute("PRAGMA table_info(messages)") as cur:
             cols = {row["name"] for row in await cur.fetchall()}
         if "media_bytes" not in cols:
@@ -487,21 +527,30 @@ class Database:
         user_chat_id: int,
         is_enabled: bool,
         can_reply: bool,
+        can_delete_all_messages: bool = False,
     ) -> None:
         """Insert or update a Telegram Business connection and ensure default settings."""
         await self.conn.execute(
             """
             INSERT INTO business_connections
-                (connection_id, user_id, user_chat_id, is_enabled, can_reply, updated_at)
-            VALUES (?, ?, ?, ?, ?, strftime('%s', 'now'))
+                (connection_id, user_id, user_chat_id, is_enabled, can_reply, can_delete_all_messages, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, strftime('%s', 'now'))
             ON CONFLICT(connection_id) DO UPDATE SET
                 user_id = excluded.user_id,
                 user_chat_id = excluded.user_chat_id,
                 is_enabled = excluded.is_enabled,
                 can_reply = excluded.can_reply,
+                can_delete_all_messages = excluded.can_delete_all_messages,
                 updated_at = strftime('%s', 'now')
             """,
-            (connection_id, user_id, user_chat_id, int(is_enabled), int(can_reply)),
+            (
+                connection_id,
+                user_id,
+                user_chat_id,
+                int(is_enabled),
+                int(can_reply),
+                int(can_delete_all_messages),
+            ),
         )
         await self.conn.execute(
             "INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)",
@@ -523,6 +572,7 @@ class Database:
             user_chat_id=row["user_chat_id"],
             is_enabled=bool(row["is_enabled"]),
             can_reply=bool(row["can_reply"]),
+            can_delete_all_messages=bool(row["can_delete_all_messages"]),
         )
 
     async def get_user_connections(self, user_id: int) -> list[ConnectionRecord]:
@@ -538,6 +588,7 @@ class Database:
                 user_chat_id=r["user_chat_id"],
                 is_enabled=bool(r["is_enabled"]),
                 can_reply=bool(r["can_reply"]),
+                can_delete_all_messages=bool(r["can_delete_all_messages"]),
             )
             for r in rows
         ]
@@ -560,7 +611,19 @@ class Database:
             notify_edited=bool(row["notify_edited"]),
             auto_save_protected=bool(row["auto_save_protected"]),
             ignore_own_actions=bool(row["ignore_own_actions"]),
+            antimute_enabled=bool(row["antimute_enabled"]),
         )
+
+    async def is_antimute_enabled(self, user_id: int) -> bool:
+        """Check whether user_id enabled Anti-Mute mode without creating a settings row."""
+        if user_id <= 0:
+            return False
+        async with self.conn.execute(
+            "SELECT antimute_enabled FROM user_settings WHERE user_id = ?",
+            (user_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        return bool(row and row["antimute_enabled"])
 
     async def toggle_setting(self, user_id: int, field: str) -> UserSettings:
         """Toggle one boolean column in user_settings safely via allowlist."""
@@ -569,6 +632,7 @@ class Database:
             "notify_edited",
             "auto_save_protected",
             "ignore_own_actions",
+            "antimute_enabled",
         }
         if field not in allowed:
             raise ValueError(f"Unsupported setting field: {field}")
@@ -579,6 +643,76 @@ class Database:
         )
         await self.conn.commit()
         return await self.get_settings(user_id)
+
+    async def set_mute(
+        self,
+        connection_id: str,
+        chat_id: int,
+        owner_user_id: int,
+        strong: bool = False,
+        expires_at: int | None = None,
+    ) -> MuteRecord:
+        """Create or update a per-chat mute rule under a business connection."""
+        now = int(time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO business_mutes
+                (business_connection_id, chat_id, owner_user_id, strong, expires_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(business_connection_id, chat_id) DO UPDATE SET
+                owner_user_id = excluded.owner_user_id,
+                strong = excluded.strong,
+                expires_at = excluded.expires_at,
+                created_at = excluded.created_at
+            """,
+            (connection_id, chat_id, owner_user_id, int(strong), expires_at, now),
+        )
+        await self.conn.commit()
+        return MuteRecord(
+            business_connection_id=connection_id,
+            chat_id=chat_id,
+            owner_user_id=owner_user_id,
+            strong=strong,
+            expires_at=expires_at,
+            created_at=now,
+        )
+
+    async def clear_mute(self, connection_id: str, chat_id: int) -> bool:
+        """Remove a mute rule and return True if one existed."""
+        cur = await self.conn.execute(
+            "DELETE FROM business_mutes WHERE business_connection_id = ? AND chat_id = ?",
+            (connection_id, chat_id),
+        )
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def get_active_mute(
+        self,
+        connection_id: str,
+        chat_id: int,
+        now_ts: int | None = None,
+    ) -> MuteRecord | None:
+        """Return active mute rule for chat_id, purging expired entries automatically."""
+        now = int(time.time()) if now_ts is None else now_ts
+        async with self.conn.execute(
+            "SELECT * FROM business_mutes WHERE business_connection_id = ? AND chat_id = ?",
+            (connection_id, chat_id),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        expires_at = row["expires_at"]
+        if expires_at is not None and int(expires_at) <= now:
+            await self.clear_mute(connection_id, chat_id)
+            return None
+        return MuteRecord(
+            business_connection_id=row["business_connection_id"],
+            chat_id=row["chat_id"],
+            owner_user_id=row["owner_user_id"],
+            strong=bool(row["strong"]),
+            expires_at=int(expires_at) if expires_at is not None else None,
+            created_at=int(row["created_at"]),
+        )
 
     async def save_message(self, msg: StoredMessage) -> None:
         """Persist a new business message snapshot."""
