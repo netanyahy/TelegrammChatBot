@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import hmac
+import io
 import html
 import json
 import logging
@@ -13,6 +14,7 @@ import re
 import stat
 import time
 from collections import defaultdict, deque
+from pathlib import Path
 import urllib.parse as urlparse
 from typing import Any
 
@@ -20,6 +22,7 @@ from aiohttp import web
 
 from .config import Config
 from .db import Database
+from .media import sanitize_media_ext
 
 logger = logging.getLogger(__name__)
 
@@ -303,7 +306,7 @@ def _format_export_html(brand_name: str, chat_title: str, messages: list[dict[st
 </div></body></html>"""
 
 
-def build_web_app(config: Config, db: Database) -> web.Application:
+def build_web_app(config: Config, db: Database, bot: Any = None) -> web.Application:
     """Build aiohttp web application for the DiaTh chat archive & Telegram Mini App."""
     rate_buckets: dict[str, deque[float]] = defaultdict(deque)
 
@@ -463,62 +466,14 @@ def build_web_app(config: Config, db: Database) -> web.Application:
             search=search,
         )
         owners = await db.web_list_owners() if is_admin else []
-        is_unlimited = is_admin and config.admin_unlimited_storage
-        is_ret_unlimited = is_admin and config.admin_unlimited_retention
-        storage = await db.get_storage_status(
-            uid,
-            config.base_storage_bytes,
-            is_unlimited=is_unlimited,
-            retention_days=config.default_retention_days,
-            retention_month_days=config.retention_month_days,
-            retention_max_months=config.retention_max_months,
-            is_retention_unlimited=is_ret_unlimited,
-        )
-        storage["pack_1gb_stars"] = config.storage_pack_1gb_stars
-        storage["retention_month_stars"] = config.retention_month_stars
-        storage["retention_max_months"] = config.retention_max_months
         return web.json_response(
             {
                 "viewer_id": uid,
                 "is_admin": is_admin,
                 "summary": _build_summary(chats),
-                "storage": storage,
+                "storage": {"mode": "cloud", "unlimited": True},
                 "chats": chats,
                 "owners": owners,
-            }
-        )
-
-    async def api_storage_cleanup(request: web.Request) -> web.Response:
-        auth = await _get_authenticated_user(request, db, config)
-        if auth is None:
-            return web.json_response({"error": "unauthorized"}, status=401)
-        uid, is_admin, _, used_header = auth
-        if not config.web_no_auth and not used_header:
-            return web.json_response({"error": "csrf_required"}, status=403)
-        if config.web_no_auth and request.headers.get("X-DiaTh-Requested-With") != "1":
-            return web.json_response({"error": "csrf_required"}, status=403)
-
-        removed, freed = await db.cleanup_user_normal_media(uid, media_dir=config.media_dir)
-        is_unlimited = is_admin and config.admin_unlimited_storage
-        is_ret_unlimited = is_admin and config.admin_unlimited_retention
-        storage = await db.get_storage_status(
-            uid,
-            config.base_storage_bytes,
-            is_unlimited=is_unlimited,
-            retention_days=config.default_retention_days,
-            retention_month_days=config.retention_month_days,
-            retention_max_months=config.retention_max_months,
-            is_retention_unlimited=is_ret_unlimited,
-        )
-        storage["pack_1gb_stars"] = config.storage_pack_1gb_stars
-        storage["retention_month_stars"] = config.retention_month_stars
-        storage["retention_max_months"] = config.retention_max_months
-        return web.json_response(
-            {
-                "ok": True,
-                "removed": removed,
-                "freed_bytes": freed,
-                "storage": storage,
             }
         )
 
@@ -625,33 +580,79 @@ def build_web_app(config: Config, db: Database) -> web.Application:
         if chat_id is None or message_id is None:
             raise web.HTTPBadRequest()
 
-        path = await db.web_get_media_path(
+        rec = await db.web_get_media_record(
             connection_id=conn_id,
             chat_id=chat_id,
             message_id=message_id,
             viewer_user_id=uid,
             is_admin=is_admin,
         )
-        if path is None:
+        if rec is None:
             raise web.HTTPNotFound()
 
-        media_root = config.media_dir.resolve()
-        try:
-            path.relative_to(media_root)
-        except ValueError:
-            raise web.HTTPForbidden()
-
-        ctype, _ = mimetypes.guess_type(str(path))
-        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", path.name) or "file.bin"
-        force_dl = request.query.get("download") == "1" or ctype not in SAFE_INLINE_MIMES
-        headers = {
+        base_headers = {
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "default-src 'none'; sandbox",
         }
+
+        if rec.local_path:
+            path = Path(rec.local_path).resolve()
+            media_root = config.media_dir.resolve()
+            try:
+                path.relative_to(media_root)
+            except ValueError:
+                raise web.HTTPForbidden()
+            if path.is_file():
+                ctype, _ = mimetypes.guess_type(str(path))
+                safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", path.name) or "file.bin"
+                force_dl = request.query.get("download") == "1" or ctype not in SAFE_INLINE_MIMES
+                headers = dict(base_headers)
+                if force_dl:
+                    headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
+                    headers["Content-Type"] = "application/octet-stream"
+                return web.FileResponse(path=path, headers=headers)
+
+        if not rec.file_id or bot is None:
+            raise web.HTTPNotFound()
+
+        try:
+            tg_file = await bot.get_file(rec.file_id)
+            if not tg_file.file_path:
+                raise web.HTTPNotFound()
+            if tg_file.file_size and tg_file.file_size > config.max_media_bytes:
+                raise web.HTTPRequestEntityTooLarge()
+            buf = io.BytesIO()
+            await bot.download_file(tg_file.file_path, destination=buf)
+            data_bytes = buf.getvalue()
+        except web.HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("Failed streaming cloud media %s: %s", rec.message_id, exc)
+            raise web.HTTPBadGateway()
+
+        default_exts = {
+            "photo": ".jpg",
+            "video": ".mp4",
+            "video_note": ".mp4",
+            "voice": ".ogg",
+            "audio": ".mp3",
+            "animation": ".mp4",
+            "sticker": ".webp",
+        }
+        raw_ext = Path(tg_file.file_path).suffix or default_exts.get(rec.media_type, ".bin")
+        safe_ext = sanitize_media_ext(raw_ext, default_exts.get(rec.media_type, ".bin"))
+        ctype, _ = mimetypes.guess_type(f"media{safe_ext}")
+        safe_name = f"diath_{rec.chat_id}_{rec.message_id}{safe_ext}"
+        force_dl = request.query.get("download") == "1" or ctype not in SAFE_INLINE_MIMES
+        headers = dict(base_headers)
         if force_dl:
             headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
             headers["Content-Type"] = "application/octet-stream"
-        return web.FileResponse(path=path, headers=headers)
+        return web.Response(
+            body=data_bytes,
+            content_type=(headers.get("Content-Type") or ctype or "application/octet-stream"),
+            headers=headers,
+        )
 
     app.router.add_get("/", handle_index)
     app.router.add_get("/auth", handle_auth)
@@ -659,7 +660,6 @@ def build_web_app(config: Config, db: Database) -> web.Application:
     app.router.add_post("/api/webapp-auth", api_webapp_auth)
     app.router.add_post("/api/browser-link", api_browser_link)
     app.router.add_get("/api/chats", api_chats)
-    app.router.add_post("/api/storage/cleanup", api_storage_cleanup)
     app.router.add_get("/api/media-feed", api_media_feed)
     app.router.add_get("/api/chats/{conn_id}/{chat_id}/messages", api_messages)
     app.router.add_get("/api/chats/{conn_id}/{chat_id}/export", api_export)
@@ -1271,7 +1271,7 @@ def _render_app_html(
     <div class="summary-scroll">
       {admin_controls_block}
       <div class="sum-card glass">
-        <h3>💾 Ваше хранилище</h3>
+        <h3>☁️ Облачное хранение</h3>
         <div id="storageCardBody" style="display:flex;flex-direction:column;gap:8px;font-size:12px;color:var(--muted);"></div>
       </div>
       <div class="sum-card glass">
@@ -1746,56 +1746,17 @@ function fmtBytes(n) {{
   return Math.max(0, Math.round(n / 1024)) + " КБ";
 }}
 
-async function cleanupNormalStorage() {{
-  const res = await fetch("/api/storage/cleanup", {{ method: "POST", headers: authHeaders() }});
-  if (res.status === 401) {{ location.href = "/"; return; }}
-  const data = await res.json();
-  if (data.ok) {{
-    storageData = data.storage || storageData;
-    renderSummary();
-    showToast(`Освобождено ${{fmtBytes(data.freed_bytes || 0)}}`);
-    lastChatsHash = "";
-    loadChats(true);
-  }}
-}}
-
 function renderSummary() {{
   const stBox = document.getElementById("storageCardBody");
-  if (stBox && storageData) {{
-    const used = fmtBytes(storageData.used_bytes || 0);
-    const norm = fmtBytes(storageData.normal_bytes || 0);
-    const imp = fmtBytes(storageData.important_bytes || 0);
-    const head = storageData.is_unlimited
-      ? `<div style="display:flex;justify-content:space-between;color:#fff;font-weight:600;"><span>Занято: ${{used}}</span><span>Админ (безлимит)</span></div>`
-      : `<div style="display:flex;justify-content:space-between;color:#fff;font-weight:600;"><span>Занято: ${{used}}</span><span>Лимит: ${{fmtBytes(storageData.quota_bytes || 0)}} (${{storageData.percent || 0}}%)</span></div>`;
-    const bar = storageData.is_unlimited
-      ? ""
-      : `<div style="height:8px;border-radius:999px;background:rgba(255,255,255,0.08);overflow:hidden;"><div style="height:100%;width:${{Math.min(100, storageData.percent || 0)}}%;background:linear-gradient(90deg,#9ca3af,#f3f4f6);border-radius:999px;transition:width .4s ease;"></div></div>`;
-    let retLine = "";
-    if (storageData.is_retention_unlimited) {{
-      retLine = `<div style="font-size:11px;color:#d1d5db;">⏳ Срок хранения: <b>♾️ Анлим (Админ)</b></div>`;
-    }} else if (storageData.retention_active && storageData.retention_until) {{
-      const dtStr = new Date(storageData.retention_until * 1000).toLocaleDateString("ru-RU");
-      retLine = `<div style="font-size:11px;color:#fde68a;">⏳ Защита от удаления до <b>${{dtStr}}</b> (макс. ${{storageData.retention_max_months || 2}} мес.)</div>`;
-    }} else {{
-      retLine = `<div style="font-size:11px;color:var(--muted);">⏳ Автоочистка сообщений и фото: <b>через ${{storageData.retention_days || 45}} дн.</b> (продлить на +1 мес за ${{storageData.retention_month_stars || 30}} ⭐️ в <code>/storage</code>)</div>`;
-    }}
-    const buyHint = storageData.is_unlimited
-      ? ""
-      : `<div style="font-size:11px;color:var(--muted);">Докупить <b>+1 ГБ за ${{storageData.pack_1gb_stars || 10}} ⭐️</b> можно командой <code>/storage</code> в чате бота.</div>`;
-    const cleanBtn = (storageData.normal_bytes || 0) > 0
-      ? `<button onclick="cleanupNormalStorage()" class="dl-btn pressable" style="justify-content:center;padding:8px 12px;">🧹 Очистить обычные медиа (${{norm}})</button>`
-      : "";
+  if (stBox) {{
     stBox.innerHTML = `
-      ${{head}}
-      ${{bar}}
-      <div style="display:flex;justify-content:space-between;font-size:11px;">
-        <span>Обычные медиа: <b style="color:#e5e7eb;">${{norm}}</b></span>
-        <span>Удалённые/TTL: <b style="color:#fca5a5;">${{imp}}</b></span>
+      <div style="display:flex;justify-content:space-between;color:#fff;font-weight:600;">
+        <span>Статус лимитов</span>
+        <span style="color:#6ee7b7;">♾️ Без ограничений</span>
       </div>
-      ${{retLine}}
-      ${{cleanBtn}}
-      ${{buyHint}}
+      <div style="font-size:12px;line-height:1.5;color:var(--muted);">
+        Все фото, видео, голосовые и кружки сразу сохраняются в ваш личный чат с ботом (облако Telegram) и не занимают диск сервера. Лимитов по ГБ и дням хранения нет.
+      </div>
     `;
   }}
 
@@ -1959,9 +1920,9 @@ setInterval(() => {{
 </html>"""
 
 
-async def start_web_server(config: Config, db: Database) -> web.AppRunner:
+async def start_web_server(config: Config, db: Database, bot: Any = None) -> web.AppRunner:
     """Start the aiohttp web panel server cleanly as an async background runner."""
-    app = build_web_app(config, db)
+    app = build_web_app(config, db, bot=bot)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, host=config.web_host, port=config.web_port)

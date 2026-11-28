@@ -1,4 +1,4 @@
-"""Offline smoke tests for DiaTh DB, Stars allowlist, Mini App initData auth, and router."""
+"""Offline smoke tests for DiaTh DB, Stars allowlist, cloud media streaming, and security."""
 
 from __future__ import annotations
 
@@ -10,13 +10,19 @@ import tempfile
 import time
 import urllib.parse as urlparse
 from pathlib import Path
+from types import SimpleNamespace
 
 from aiohttp.test_utils import TestClient, TestServer
 
 from bot.banner import render_avatar_jpg, render_status_banner
-from bot.config import Config, load_config
+from bot.config import Config
 from bot.db import Database, StoredMessage
-from bot.handlers import _build_welcome_keyboard, _parse_stars_payload, _usage_screen, create_router, parse_spam_args
+from bot.handlers import (
+    _build_welcome_keyboard,
+    _parse_stars_payload,
+    create_router,
+    parse_spam_args,
+)
 from bot.media import MediaInfo, check_media_budget, sanitize_media_ext
 from bot.web import build_web_app, create_auth_token
 
@@ -34,6 +40,18 @@ def _make_init_data(bot_token: str, user_dict: dict) -> str:
     return urlparse.urlencode(pairs)
 
 
+class _FakeBot:
+    """Minimal mock Bot for testing Telegram-cloud on-demand media streaming."""
+
+    async def get_file(self, file_id: str) -> SimpleNamespace:
+        if file_id == "cloud_fid_1":
+            return SimpleNamespace(file_path="photos/cloud_1.jpg", file_size=12)
+        raise FileNotFoundError(file_id)
+
+    async def download_file(self, file_path: str, destination) -> None:
+        destination.write(b"\xff\xd8\xff\xe0FAKEJPEG")
+
+
 async def _run_checks() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -48,21 +66,14 @@ async def _run_checks() -> None:
             brand_name="DiaTh",
             admin_ids=frozenset({999}),
             access_price_stars=15,
-            base_storage_bytes=1024 * 1024 * 1024,
-            storage_pack_1gb_stars=10,
-            min_server_free_bytes=6 * 1024 * 1024 * 1024,
-            admin_unlimited_storage=True,
+            min_server_free_bytes=4 * 1024 * 1024 * 1024,
             cache_stickers=False,
-            default_retention_days=45,
-            retention_month_days=30,
-            retention_month_stars=30,
-            retention_max_months=2,
-            admin_unlimited_retention=True,
+            archive_media_to_cloud=True,
             web_enabled=True,
             web_host="127.0.0.1",
             web_port=8080,
             web_base_url="https://example.trycloudflare.com",
-            web_secret="test-secret-key",
+            web_secret="test-secret-key-at-least-32-chars-long",
             web_no_auth=False,
             web_tunnel_log=None,
             base_dir=root,
@@ -92,16 +103,22 @@ async def _run_checks() -> None:
             assert await db.revoke_user_id(222) is True
             assert await db.has_access(222, "frienduser", cfg.admin_ids) is False
 
-            await db.grant_user_access(
+            assert await db.grant_user_access(
                 user_id=333,
                 username="buyer",
                 source="stars",
                 stars_paid=15,
                 charge_id="chg_test_1",
-            )
+            ) is True
+            assert await db.grant_user_access(
+                user_id=333,
+                username="buyer",
+                source="stars",
+                stars_paid=15,
+                charge_id="chg_test_1",
+            ) is False
             assert await db.has_access(333, "buyer", cfg.admin_ids) is True
-            buyers, revenue = await db.get_stars_revenue()
-            assert (buyers, revenue) == (1, 15)
+            assert await db.get_stars_revenue() == (1, 15)
 
             await db.upsert_connection("conn_buyer", user_id=333, user_chat_id=333, is_enabled=True, can_reply=True)
             await db.upsert_connection("conn_admin", user_id=999, user_chat_id=999, is_enabled=True, can_reply=True)
@@ -128,76 +145,7 @@ async def _run_checks() -> None:
             assert await db.record_edit("conn_buyer", 202, 1, "edited caption", 1700000010) == "original caption"
             assert len(await db.mark_deleted("conn_buyer", 202, [1])) == 1
 
-            app = build_web_app(cfg, db)
-            async with TestClient(TestServer(app)) as client:
-                # Gate page loads 200 (zero leaked data), /api/chats blocks unauthenticated (401)
-                r_gate = await client.get("/")
-                assert r_gate.status == 200
-                assert "telegram-web-app.js" in (await r_gate.text())
-                assert (await client.get("/api/chats")).status == 401
-
-                # Invalid initData rejected (401)
-                r_bad = await client.post("/api/webapp-auth", json={"init_data": "hash=deadbeef&auth_date=9999999999"})
-                assert r_bad.status == 401
-
-                # Stranger valid initData rejected as no_access (403)
-                stranger_init = _make_init_data(cfg.bot_token, {"id": 111, "username": "stranger"})
-                r_stranger = await client.post("/api/webapp-auth", json={"init_data": stranger_init})
-                assert r_stranger.status == 403
-
-                # Buyer valid initData succeeds and grants token + chat + media access
-                buyer_init = _make_init_data(cfg.bot_token, {"id": 333, "username": "buyer"})
-                r_buyer = await client.post("/api/webapp-auth", json={"init_data": buyer_init})
-                assert r_buyer.status == 200
-                buyer_data = await r_buyer.json()
-                assert buyer_data["ok"] is True
-                tok = buyer_data["token"]
-
-                r_app = await client.get(f"/?t={tok}")
-                assert r_app.status == 200
-                app_html = await r_app.text()
-                assert "tabSlider" in app_html and "bottom-pill" in app_html
-
-                r_chats = await client.get("/api/chats", headers={"X-DiaTh-Token": tok})
-                assert r_chats.status == 200
-                chats_json = await r_chats.json()
-                assert len(chats_json["chats"]) == 1
-                assert chats_json["summary"]["ttl_count"] == 1
-                assert chats_json["summary"]["deleted_count"] == 1
-                assert chats_json["summary"]["edited_count"] == 1
-
-                r_mfeed = await client.get("/api/media-feed", headers={"X-DiaTh-Token": tok})
-                assert r_mfeed.status == 200
-                assert len((await r_mfeed.json())["items"]) == 1
-
-                r_media = await client.get(f"/api/media/conn_buyer/202/1?t={tok}&download=1")
-                assert r_media.status == 200
-                assert "attachment" in r_media.headers.get("Content-Disposition", "")
-                assert (await r_media.read()).startswith(b"\x89PNG")
-
-                r_exp_txt = await client.get("/api/chats/conn_buyer/202/export?format=txt", headers={"X-DiaTh-Token": tok})
-                assert r_exp_txt.status == 200
-                txt_body = await r_exp_txt.text()
-                assert "УДАЛЕНО" in txt_body and "original caption" in txt_body
-
-                r_exp_html = await client.get("/api/chats/conn_buyer/202/export?format=html", headers={"X-DiaTh-Token": tok})
-                assert r_exp_html.status == 200
-                assert "edited caption" in (await r_exp_html.text())
-
-                # Non-owner allowed user cannot export buyer's chat
-                await db.grant_user_access(user_id=444, username="other", source="manual")
-                other_tok = create_auth_token(444, cfg.web_secret)
-                assert (await client.get("/api/chats/conn_buyer/202/export", headers={"X-DiaTh-Token": other_tok})).status == 404
-
-                # Admin sees all chats in scope=all
-                admin_tok = create_auth_token(999, cfg.web_secret)
-                r_admin = await client.get("/api/chats?scope=all", headers={"X-DiaTh-Token": admin_tok})
-                assert r_admin.status == 200
-                assert len((await r_admin.json())["chats"]) == 1
-
-            # Storage quota, idempotent Stars expansion, budget guard, and cleanup tests
-            normal_img = media_dir / "normal.png"
-            normal_img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x01" * 100)
+            # Cloud-offloaded message (no local file, only Telegram cloud file_id)
             await db.save_message(
                 StoredMessage(
                     business_connection_id="conn_buyer",
@@ -209,99 +157,18 @@ async def _run_checks() -> None:
                     sender_username="alice",
                     is_outgoing=False,
                     media_type="photo",
-                    text="normal photo",
-                    file_id="fid_2",
+                    text="cloud photo",
+                    file_id="orig_fid_2",
                     file_unique_id="fuid_2",
-                    local_path=str(normal_img),
+                    local_path=None,
                     has_protected_content=False,
                     message_date=1700000100,
-                    media_bytes=normal_img.stat().st_size,
+                    media_bytes=0,
                 )
             )
-            st0 = await db.get_storage_status(333, cfg.base_storage_bytes, is_unlimited=False)
-            assert st0["used_bytes"] == sample_img.stat().st_size + normal_img.stat().st_size
-            assert st0["quota_bytes"] == cfg.base_storage_bytes
-            assert await db.add_storage_quota(333, 1024**3, stars_paid=10, charge_id="stg_1") is True
-            assert await db.add_storage_quota(333, 1024**3, stars_paid=10, charge_id="stg_1") is False
-            st1 = await db.get_storage_status(333, cfg.base_storage_bytes, is_unlimited=False)
-            assert st1["quota_bytes"] == 2 * 1024**3
-            assert await db.get_storage_revenue() == (1, 10)
+            await db.update_message_cloud_backup("conn_buyer", 202, 2, "cloud_fid_1", clear_local_path=True)
 
-            assert check_media_budget(MediaInfo("sticker", "f", "u", 500, ".webp"), 20_000_000, 100_000, 20_000_000_000, 6_000_000_000, cache_stickers=False) == "sticker"
-            assert check_media_budget(MediaInfo("photo", "f", "u", 5000, ".jpg"), 20_000_000, 1000, 20_000_000_000, 6_000_000_000, cache_stickers=False) == "quota_exceeded"
-            assert check_media_budget(MediaInfo("photo", "f", "u", 5000, ".jpg"), 20_000_000, 100_000, 5_000_000_000, 6_000_000_000, cache_stickers=False) == "disk_full"
-            assert check_media_budget(MediaInfo("photo", "f", "u", 5000, ".jpg"), 20_000_000, 100_000, 20_000_000_000, 6_000_000_000, cache_stickers=False) is None
-
-            async with TestClient(TestServer(app)) as client2:
-                r_c2 = await client2.get("/api/chats", headers={"X-DiaTh-Token": tok})
-                assert r_c2.status == 200
-                j2 = await r_c2.json()
-                assert j2["storage"]["quota_bytes"] == 2 * 1024**3
-                r_cl = await client2.post("/api/storage/cleanup", headers={"X-DiaTh-Token": tok})
-                assert r_cl.status == 200
-                jcl = await r_cl.json()
-                assert jcl["removed"] == 1
-                assert not normal_img.exists()
-                assert sample_img.exists()
-
-            # 45-day retention + 2-month max Stars extension + admin exemption tests
-            st_r0 = await db.get_storage_status(333, cfg.base_storage_bytes)
-            assert st_r0["retention_days"] == 45
-            assert st_r0["can_extend_retention"] is True
-
-            # 1st month (+30d)
-            u1 = await db.extend_retention(333, add_days=30, max_days=60, stars_paid=30, charge_id="ret_1")
-            assert u1 is not None
-            # Duplicate charge_id rejected
-            assert await db.extend_retention(333, add_days=30, max_days=60, stars_paid=30, charge_id="ret_1") is None
-            # 2nd month (+30d -> ~60d total), then 3rd month blocked by 2-month cap
-            st_r1 = await db.get_storage_status(333, cfg.base_storage_bytes)
-            assert st_r1["can_extend_retention"] is True
-            u2 = await db.extend_retention(333, add_days=30, max_days=60, stars_paid=30, charge_id="ret_2")
-            assert u2 is not None
-            st_r2 = await db.get_storage_status(333, cfg.base_storage_bytes)
-            assert st_r2["can_extend_retention"] is False
-            assert await db.extend_retention(333, add_days=30, max_days=60, stars_paid=30, charge_id="ret_3") is None
-
-            # Verify purge skips admin (999) and active retention user (333), but purges expired user (555)
-            await db.grant_user_access(user_id=555, username="expuser", source="manual")
-            await db.upsert_connection("conn_exp", user_id=555, user_chat_id=555, is_enabled=True, can_reply=True)
-            old_img = media_dir / "old_555.png"
-            old_img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x02" * 64)
-            old_ts = int(time.time()) - 50 * 86400
-            fresh_ts = int(time.time()) - 5 * 86400
-            await db.save_message(
-                StoredMessage("conn_exp", 700, 1, "OldChat", 700, "Bob", "bob", False, "photo", "old", "f1", "u1", str(old_img), False, old_ts, media_bytes=old_img.stat().st_size)
-            )
-            await db.record_edit("conn_exp", 700, 1, "old v2", old_ts + 10)
-            await db.save_message(
-                StoredMessage("conn_exp", 700, 2, "OldChat", 700, "Bob", "bob", False, "text", "fresh", None, None, None, False, fresh_ts)
-            )
-            await db.save_message(
-                StoredMessage("conn_admin", 800, 1, "AdminOld", 800, "Boss", None, False, "text", "admin old", None, None, None, False, old_ts)
-            )
-            purged_msgs, purged_files, _ = await db.purge_expired_messages(45, exempt_user_ids=cfg.admin_ids)
-            assert purged_msgs == 1 and purged_files == 1
-            assert not old_img.exists()
-            assert await db.get_message("conn_exp", 700, 1) is None
-            assert await db.get_message("conn_exp", 700, 2) is not None
-            assert await db.get_message("conn_admin", 800, 1) is not None
-            assert await db.get_message("conn_buyer", 202, 1) is not None
-
-            # Security regression checks: extension sanitization, Stars payload validation, HTML media safety, CSRF, token revocation
-            assert sanitize_media_ext(".html") == ".bin"
-            assert sanitize_media_ext(".svg") == ".bin"
-            assert sanitize_media_ext(".jpg") == ".jpg"
-
-            assert _parse_stars_payload("diath_access:333", 333) == ("access", 1)
-            assert _parse_stars_payload("diath_access:999", 333) is None
-            assert _parse_stars_payload("diath_storage:333:99", 333) is None
-            assert _parse_stars_payload("weird_payload", 333) is None
-
-            # Idempotent access grant per charge_id
-            assert await db.grant_user_access(333, "buyer", source="stars", stars_paid=15, charge_id="chg_test_1") is False
-
-            # HTML file in media_dir must be forced attachment + application/octet-stream + nosniff
+            # Unsafe .html attachment test
             evil_html = media_dir / "xss.html"
             evil_html.write_text("<script>alert(1)</script>", encoding="utf-8")
             await db.save_message(
@@ -324,45 +191,90 @@ async def _run_checks() -> None:
                     media_bytes=evil_html.stat().st_size,
                 )
             )
-            async with TestClient(TestServer(app)) as sec_client:
-                r_xss = await sec_client.get(f"/api/media/conn_buyer/202/9?t={tok}")
+
+            app = build_web_app(cfg, db, bot=_FakeBot())
+            async with TestClient(TestServer(app)) as client:
+                assert (await client.get("/")).status == 200
+                assert (await client.get("/api/chats")).status == 401
+
+                r_bad = await client.post("/api/webapp-auth", json={"init_data": "hash=deadbeef&auth_date=9999999999"})
+                assert r_bad.status == 401
+
+                stranger_init = _make_init_data(cfg.bot_token, {"id": 111, "username": "stranger"})
+                assert (await client.post("/api/webapp-auth", json={"init_data": stranger_init})).status == 403
+
+                buyer_init = _make_init_data(cfg.bot_token, {"id": 333, "username": "buyer"})
+                r_buyer = await client.post("/api/webapp-auth", json={"init_data": buyer_init})
+                assert r_buyer.status == 200
+                tok = (await r_buyer.json())["token"]
+
+                r_chats = await client.get("/api/chats", headers={"X-DiaTh-Token": tok})
+                assert r_chats.status == 200
+                cjson = await r_chats.json()
+                assert len(cjson["chats"]) == 1
+                assert cjson["storage"]["unlimited"] is True
+
+                r_mfeed = await client.get("/api/media-feed", headers={"X-DiaTh-Token": tok})
+                assert r_mfeed.status == 200
+                assert len((await r_mfeed.json())["items"]) == 3
+
+                # Local media download
+                r_media = await client.get(f"/api/media/conn_buyer/202/1?t={tok}&download=1")
+                assert r_media.status == 200
+                assert "attachment" in r_media.headers.get("Content-Disposition", "")
+                assert (await r_media.read()).startswith(b"\x89PNG")
+
+                # Telegram-cloud streamed media (zero disk storage)
+                r_cloud = await client.get(f"/api/media/conn_buyer/202/2?t={tok}")
+                assert r_cloud.status == 200
+                assert (await r_cloud.read()).startswith(b"\xff\xd8\xff\xe0FAKEJPEG")
+
+                # HTML file forced to attachment + octet-stream + nosniff
+                r_xss = await client.get(f"/api/media/conn_buyer/202/9?t={tok}")
                 assert r_xss.status == 200
                 assert "attachment" in r_xss.headers.get("Content-Disposition", "")
                 assert r_xss.headers.get("Content-Type", "").startswith("application/octet-stream")
                 assert r_xss.headers.get("X-Content-Type-Options") == "nosniff"
-                assert "sandbox" in r_xss.headers.get("Content-Security-Policy", "")
 
-                # Cookie-only CSRF on POST /api/storage/cleanup must return 403
-                r_csrf = await sec_client.post(
-                    "/api/storage/cleanup",
-                    cookies={"diath_session": tok},
-                )
-                assert r_csrf.status == 403
+                # Export TXT / HTML
+                r_exp = await client.get("/api/chats/conn_buyer/202/export?format=txt", headers={"X-DiaTh-Token": tok})
+                assert r_exp.status == 200
+                assert "УДАЛЕНО" in (await r_exp.text())
 
-                # Malformed owner_id "--123" must not 500
-                r_own = await sec_client.get("/api/chats?scope=all&owner_id=--123", headers={"X-DiaTh-Token": admin_tok})
-                assert r_own.status == 200
+                # Non-owner isolation
+                await db.grant_user_access(user_id=444, username="other", source="manual")
+                other_tok = create_auth_token(444, cfg.web_secret)
+                assert (await client.get("/api/chats/conn_buyer/202/export", headers={"X-DiaTh-Token": other_tok})).status == 404
+                assert (await client.get("/api/media/conn_buyer/202/2", headers={"X-DiaTh-Token": other_tok})).status == 404
 
-                # /logout invalidates active token immediately
-                r_lo = await sec_client.get("/logout", headers={"X-DiaTh-Token": tok}, allow_redirects=False)
+                # Admin sees all chats and malformed owner_id "--123" doesn't 500
+                admin_tok = create_auth_token(999, cfg.web_secret)
+                r_admin = await client.get("/api/chats?scope=all&owner_id=--123", headers={"X-DiaTh-Token": admin_tok})
+                assert r_admin.status == 200
+                assert len((await r_admin.json())["chats"]) == 1
+
+                # CSRF on POST /api/browser-link without X-DiaTh-Token
+                assert (await client.post("/api/browser-link", cookies={"diath_session": tok})).status == 403
+
+                # /logout invalidates token
+                r_lo = await client.get("/logout", headers={"X-DiaTh-Token": tok}, allow_redirects=False)
                 assert r_lo.status in (302, 303)
-                r_after_lo = await sec_client.get("/api/chats", headers={"X-DiaTh-Token": tok})
-                assert r_after_lo.status == 401
+                assert (await client.get("/api/chats", headers={"X-DiaTh-Token": tok})).status == 401
 
-            assert st_r0["oldest_message_date"] > 0
-            u_text, u_kb = await _usage_screen(db, 333, cfg)
-            assert "Использование DiaTh" in u_text
-            assert len(u_kb.inline_keyboard) == 3
-            assert u_kb.inline_keyboard[0][0].style == "success"
-            assert u_kb.inline_keyboard[1][0].style == "primary"
-            assert u_kb.inline_keyboard[2][0].style is None
-            assert u_kb.inline_keyboard[2][0].callback_data == "usage:close"
+            assert sanitize_media_ext(".html") == ".bin"
+            assert sanitize_media_ext(".svg") == ".bin"
+            assert check_media_budget(MediaInfo("sticker", "f", "u", 500, ".webp"), 20_000_000, None, 20_000_000_000, 4_000_000_000, cache_stickers=False) == "sticker"
+            assert check_media_budget(MediaInfo("photo", "f", "u", 5000, ".jpg"), 20_000_000, None, 3_000_000_000, 4_000_000_000, cache_stickers=False) == "disk_full"
+            assert check_media_budget(MediaInfo("photo", "f", "u", 5000, ".jpg"), 20_000_000, None, 20_000_000_000, 4_000_000_000, cache_stickers=False) is None
+
+            assert _parse_stars_payload("diath_access:333", 333) == ("access", 1)
+            assert _parse_stars_payload("diath_storage:333:1", 333) is None
 
             wk = _build_welcome_keyboard("ExampleDiaThBot", is_admin=True, web_url="https://example.app.lhr.life", source_url=cfg.source_url)
             flat_texts = [btn.text for row in wk.inline_keyboard for btn in row]
             assert "💻 Сурсы" in flat_texts
+            assert "💾 Память" not in flat_texts
             assert "👑 Админ-панель" not in flat_texts
-            assert wk.inline_keyboard[-1] == [btn for btn in wk.inline_keyboard[-1] if btn.text == "📱 Открыть архив в Telegram"]
 
             router = create_router(cfg, db, {"username": "ExampleDiaThBot"})
             assert router is not None

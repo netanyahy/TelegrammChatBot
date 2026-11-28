@@ -619,6 +619,37 @@ class Database:
         )
         await self.conn.commit()
 
+    async def update_message_cloud_backup(
+        self,
+        connection_id: str,
+        chat_id: int,
+        message_id: int,
+        cloud_file_id: str | None,
+        clear_local_path: bool = True,
+    ) -> None:
+        """Save Telegram-cloud file_id from forwarded bot-chat copy and clear local disk cache."""
+        if clear_local_path:
+            await self.conn.execute(
+                """
+                UPDATE messages
+                SET file_id = COALESCE(?, file_id),
+                    local_path = NULL,
+                    media_bytes = 0
+                WHERE business_connection_id = ? AND chat_id = ? AND message_id = ?
+                """,
+                (cloud_file_id, connection_id, chat_id, message_id),
+            )
+        else:
+            await self.conn.execute(
+                """
+                UPDATE messages
+                SET file_id = COALESCE(?, file_id)
+                WHERE business_connection_id = ? AND chat_id = ? AND message_id = ?
+                """,
+                (cloud_file_id, connection_id, chat_id, message_id),
+            )
+        await self.conn.commit()
+
     async def get_message(
         self, connection_id: str, chat_id: int, message_id: int
     ) -> StoredMessage | None:
@@ -1237,8 +1268,11 @@ class Database:
         owner_filter: int | None = None,
         limit: int = 120,
     ) -> list[dict[str, Any]]:
-        """List recent locally saved media items scoped by owner."""
-        where_parts = ["m.media_type != 'text'", "m.local_path IS NOT NULL", "m.local_path != ''"]
+        """List recent saved media items (local or Telegram cloud file_id) scoped by owner."""
+        where_parts = [
+            "m.media_type != 'text'",
+            "((m.file_id IS NOT NULL AND m.file_id != '') OR (m.local_path IS NOT NULL AND m.local_path != ''))",
+        ]
         params: list[Any] = []
         if not include_all_owners:
             where_parts.append("bc.user_id = ?")
@@ -1260,6 +1294,7 @@ class Database:
                 m.sender_name,
                 m.media_type,
                 m.text,
+                m.file_id,
                 m.local_path,
                 m.has_protected_content,
                 m.deleted,
@@ -1277,7 +1312,9 @@ class Database:
 
         items: list[dict[str, Any]] = []
         for r in rows:
-            if not r["local_path"] or not Path(r["local_path"]).is_file():
+            has_local = bool(r["local_path"] and Path(r["local_path"]).is_file())
+            has_cloud = bool(r["file_id"])
+            if not has_local and not has_cloud:
                 continue
             mid = int(r["message_id"])
             items.append(
@@ -1367,6 +1404,7 @@ class Database:
         for r in rows:
             mid = int(r["message_id"])
             has_local = bool(r["local_path"] and Path(r["local_path"]).is_file())
+            has_media = has_local or bool(r["file_id"])
             result.append(
                 {
                     "connection_id": r["business_connection_id"],
@@ -1379,10 +1417,10 @@ class Database:
                     "is_outgoing": bool(r["is_outgoing"]),
                     "media_type": r["media_type"],
                     "text": r["text"],
-                    "has_media": has_local,
+                    "has_media": has_media,
                     "media_url": (
                         f"/api/media/{urlparse.quote(r['business_connection_id'], safe='')}/{r['chat_id']}/{mid}"
-                        if has_local
+                        if has_media
                         else None
                     ),
                     "has_protected_content": bool(r["has_protected_content"]),
@@ -1413,6 +1451,25 @@ class Database:
             return None
         path = Path(msg.local_path).resolve()
         return path if path.is_file() else None
+
+    async def web_get_media_record(
+        self,
+        connection_id: str,
+        chat_id: int,
+        message_id: int,
+        viewer_user_id: int,
+        is_admin: bool = False,
+    ) -> StoredMessage | None:
+        """Verify ownership and return StoredMessage for local or Telegram-cloud media serving."""
+        conn = await self.get_connection(connection_id)
+        if conn is None:
+            return None
+        if not is_admin and conn.user_id != viewer_user_id:
+            return None
+        msg = await self.get_message(connection_id, chat_id, message_id)
+        if msg is None or msg.media_type == "text":
+            return None
+        return msg
 
     @staticmethod
     def _row_to_message(row: aiosqlite.Row) -> StoredMessage:

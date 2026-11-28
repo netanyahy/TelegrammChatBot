@@ -19,16 +19,9 @@ class Config:
     brand_name: str
     admin_ids: frozenset[int]
     access_price_stars: int
-    base_storage_bytes: int
-    storage_pack_1gb_stars: int
     min_server_free_bytes: int
-    admin_unlimited_storage: bool
     cache_stickers: bool
-    default_retention_days: int
-    retention_month_days: int
-    retention_month_stars: int
-    retention_max_months: int
-    admin_unlimited_retention: bool
+    archive_media_to_cloud: bool
     web_enabled: bool
     web_host: str
     web_port: int
@@ -89,20 +82,10 @@ def load_config(base_dir: Path | None = None) -> Config:
     admin_ids = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
 
     access_price_stars = _parse_int_env("ACCESS_PRICE_STARS", 15, minimum=1)
-    base_storage_gb = _parse_int_env("BASE_STORAGE_GB", 1, minimum=1)
-    storage_pack_1gb_stars = _parse_int_env("STORAGE_PACK_1GB_STARS", 10, minimum=1)
-    min_server_free_gb = _parse_int_env("MIN_SERVER_FREE_GB", 6, minimum=1)
-    admin_unlimited_storage = _parse_bool_env("ADMIN_UNLIMITED_STORAGE", True)
+    min_server_free_gb = _parse_int_env("MIN_SERVER_FREE_GB", 4, minimum=1)
     cache_stickers = _parse_bool_env("CACHE_STICKERS", False)
-    default_retention_days = _parse_int_env("DEFAULT_RETENTION_DAYS", 45, minimum=1)
-    retention_month_days = _parse_int_env("RETENTION_MONTH_DAYS", 30, minimum=1)
-    retention_month_stars = _parse_int_env("RETENTION_MONTH_STARS", 30, minimum=1)
-    retention_max_months = _parse_int_env("RETENTION_MAX_MONTHS", 2, minimum=1)
-    admin_unlimited_retention = _parse_bool_env("ADMIN_UNLIMITED_RETENTION", True)
+    archive_media_to_cloud = _parse_bool_env("ARCHIVE_MEDIA_TO_CLOUD", True)
 
-    web_enabled = _parse_bool_env("WEB_ENABLED", True)
-    web_host = os.getenv("WEB_HOST", "127.0.0.1").strip() or "127.0.0.1"
-    web_port = _parse_int_env("WEB_PORT", 8080, minimum=1)
     db_path = Path(os.getenv("DB_PATH", str(root / "data" / "bot.db")))
     media_dir = Path(os.getenv("MEDIA_DIR", str(root / "media")))
     templates_dir = Path(os.getenv("TEMPLATES_DIR", str(root / "templates")))
@@ -111,6 +94,9 @@ def load_config(base_dir: Path | None = None) -> Config:
     media_dir.mkdir(parents=True, exist_ok=True)
     templates_dir.mkdir(parents=True, exist_ok=True)
 
+    web_enabled = _parse_bool_env("WEB_ENABLED", True)
+    web_host = os.getenv("WEB_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    web_port = _parse_int_env("WEB_PORT", 8080, minimum=1)
     web_base_url = os.getenv("WEB_BASE_URL", f"http://127.0.0.1:{web_port}").strip().rstrip("/")
     web_secret = os.getenv("WEB_SECRET", "").strip()
     weak_markers = ("replace_with", "changeme", "example", "secret_here", "your_secret")
@@ -142,16 +128,9 @@ def load_config(base_dir: Path | None = None) -> Config:
         brand_name=brand_name,
         admin_ids=admin_ids,
         access_price_stars=access_price_stars,
-        base_storage_bytes=base_storage_gb * 1024 * 1024 * 1024,
-        storage_pack_1gb_stars=storage_pack_1gb_stars,
         min_server_free_bytes=min_server_free_gb * 1024 * 1024 * 1024,
-        admin_unlimited_storage=admin_unlimited_storage,
         cache_stickers=cache_stickers,
-        default_retention_days=default_retention_days,
-        retention_month_days=retention_month_days,
-        retention_month_stars=retention_month_stars,
-        retention_max_months=retention_max_months,
-        admin_unlimited_retention=admin_unlimited_retention,
+        archive_media_to_cloud=archive_media_to_cloud,
         web_enabled=web_enabled,
         web_host=web_host,
         web_port=web_port,

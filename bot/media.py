@@ -194,11 +194,12 @@ async def send_saved_media(
     local_path: str | None,
     file_id: str | None,
     caption_html: str,
-) -> None:
-    """Deliver a saved message (text or media) to the owner's private chat."""
+    disable_notification: bool = False,
+) -> Message | None:
+    """Deliver a saved message (text or media) to the owner's private chat and return sent Message."""
     if media_type == "text" or (not local_path and not file_id):
-        await _send_chunked_text(bot, target_chat_id, caption_html)
-        return
+        await _send_chunked_text(bot, target_chat_id, caption_html, disable_notification=disable_notification)
+        return None
 
     media_ref: FSInputFile | str
     if local_path and Path(local_path).is_file():
@@ -206,10 +207,10 @@ async def send_saved_media(
     elif file_id:
         media_ref = file_id
     else:
-        await _send_chunked_text(bot, target_chat_id, caption_html)
-        return
+        await _send_chunked_text(bot, target_chat_id, caption_html, disable_notification=disable_notification)
+        return None
 
-    senders: dict[str, Callable[..., Awaitable[object]]] = {
+    senders: dict[str, Callable[..., Awaitable[Message]]] = {
         "photo": bot.send_photo,
         "video": bot.send_video,
         "video_note": bot.send_video_note,
@@ -221,47 +222,63 @@ async def send_saved_media(
     }
     sender = senders.get(media_type)
     if sender is None:
-        await _send_chunked_text(bot, target_chat_id, caption_html)
-        return
+        await _send_chunked_text(bot, target_chat_id, caption_html, disable_notification=disable_notification)
+        return None
 
     if media_type in CAPTIONLESS_TYPES or len(caption_html) > 950:
-        await _send_chunked_text(bot, target_chat_id, caption_html)
-        await _invoke_sender_with_fallback(sender, target_chat_id, media_ref, file_id, None)
-    else:
-        await _invoke_sender_with_fallback(sender, target_chat_id, media_ref, file_id, caption_html)
+        await _send_chunked_text(bot, target_chat_id, caption_html, disable_notification=disable_notification)
+        return await _invoke_sender_with_fallback(
+            sender, target_chat_id, media_ref, file_id, None, disable_notification=disable_notification
+        )
+    return await _invoke_sender_with_fallback(
+        sender, target_chat_id, media_ref, file_id, caption_html, disable_notification=disable_notification
+    )
 
 
 async def _invoke_sender_with_fallback(
-    sender: Callable[..., Awaitable[object]],
+    sender: Callable[..., Awaitable[Message]],
     chat_id: int,
     media_ref: FSInputFile | str,
     fallback_file_id: str | None,
     caption_html: str | None,
-) -> None:
+    disable_notification: bool = False,
+) -> Message:
     kwargs: dict[str, object] = {}
     if caption_html is not None:
         kwargs["caption"] = caption_html
         kwargs["parse_mode"] = ParseMode.HTML
+    if disable_notification:
+        kwargs["disable_notification"] = True
     try:
-        await sender(chat_id, media_ref, **kwargs)
+        return await sender(chat_id, media_ref, **kwargs)
     except Exception:
         if isinstance(media_ref, FSInputFile) and fallback_file_id:
-            await sender(chat_id, fallback_file_id, **kwargs)
-        else:
-            raise
+            return await sender(chat_id, fallback_file_id, **kwargs)
+        raise
 
 
-async def _send_chunked_text(bot: Bot, chat_id: int, text: str) -> None:
+async def _send_chunked_text(
+    bot: Bot, chat_id: int, text: str, disable_notification: bool = False
+) -> None:
     limit = 4000
     if len(text) <= limit:
         try:
-            await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML)
+            await bot.send_message(
+                chat_id, text, parse_mode=ParseMode.HTML, disable_notification=disable_notification
+            )
             return
         except Exception:
             plain = re.sub(r"<[^>]+>", "", text)
-            await bot.send_message(chat_id, plain[:limit], parse_mode=None)
+            await bot.send_message(
+                chat_id, plain[:limit], parse_mode=None, disable_notification=disable_notification
+            )
             return
 
     plain = re.sub(r"<[^>]+>", "", text)
     for start in range(0, len(plain), limit):
-        await bot.send_message(chat_id, plain[start : start + limit], parse_mode=None)
+        await bot.send_message(
+            chat_id,
+            plain[start : start + limit],
+            parse_mode=None,
+            disable_notification=disable_notification,
+        )

@@ -66,13 +66,6 @@ def _parse_stars_payload(payload: str, expected_uid: int) -> tuple[str, int] | N
         if p_uid == expected_uid:
             return ("access", 1)
         return None
-    if len(parts) == 3 and parts[0] in ("diath_storage", "diath_retention"):
-        p_uid = _parse_int(parts[1])
-        qty = _parse_int(parts[2])
-        if p_uid == expected_uid and qty == 1:
-            kind = "storage" if parts[0] == "diath_storage" else "retention"
-            return (kind, 1)
-        return None
     return None
 
 
@@ -176,7 +169,6 @@ def _build_welcome_keyboard(
         ],
         [
             InlineKeyboardButton(text="📊 Статистика", callback_data="menu:stats"),
-            InlineKeyboardButton(text="💾 Память", callback_data="menu:storage"),
             InlineKeyboardButton(text="🎛 Настройки", callback_data="menu:settings"),
         ],
         info_row,
@@ -231,8 +223,8 @@ def _build_panel_nav_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="📊 Статистика", callback_data="menu:stats"),
             ],
             [
-                InlineKeyboardButton(text="💾 Память", callback_data="menu:storage"),
                 InlineKeyboardButton(text="🎛 Настройки", callback_data="menu:settings"),
+                InlineKeyboardButton(text="⌘ Команды", callback_data="menu:commands"),
             ],
         ]
     )
@@ -248,8 +240,6 @@ def _commands_text(brand: str) -> str:
         "/web — Веб-панель со всеми чатами и удалёнками\n"
         "/status — Состояние подключения Telegram Business\n"
         "/stats — Сводка по перехваченным событиям\n"
-        "/usage — Использование ГБ и дни до удаления\n"
-        "/storage — Занятое место и покупка +1 ГБ\n"
         "/settings — Переключатели логов и автосейва\n"
         "/command — Справка по командам"
         "</blockquote>\n\n"
@@ -312,210 +302,26 @@ def _progress_bar(percent: float, width: int = 10) -> str:
     return "█" * filled + "░" * (width - filled)
 
 
-async def _storage_screen(
-    db: Database,
-    user_id: int,
-    config: Config,
-) -> tuple[str, InlineKeyboardMarkup]:
-    import time as _time
-    is_admin = user_id in config.admin_ids
-    is_unlimited = is_admin and config.admin_unlimited_storage
-    is_ret_unlimited = is_admin and config.admin_unlimited_retention
-    st = await db.get_storage_status(
-        user_id,
-        config.base_storage_bytes,
-        is_unlimited=is_unlimited,
-        retention_days=config.default_retention_days,
-        retention_month_days=config.retention_month_days,
-        retention_max_months=config.retention_max_months,
-        is_retention_unlimited=is_ret_unlimited,
-    )
-    used_str = _fmt_bytes(st["used_bytes"])
-    normal_str = _fmt_bytes(st["normal_bytes"])
-    imp_str = _fmt_bytes(st["important_bytes"])
-
-    if is_unlimited:
-        free_disk = shutil.disk_usage(config.media_dir).free
-        head_line = f"💾 Занято вашим архивом: <b>{used_str}</b> (для админа без лимита)"
-        extra_line = f"🖥 Свободно на диске сервера: <b>{_fmt_bytes(free_disk)}</b>"
-    else:
-        quota_str = _fmt_bytes(st["quota_bytes"])
-        bar = _progress_bar(st["percent"])
-        head_line = f"💾 Занято: <b>{used_str}</b> из <b>{quota_str}</b> ({st['percent']}%)"
-        extra_line = f"<code>[{bar}]</code> · +докуплено: <b>{_fmt_bytes(st['extra_bytes'])}</b>"
-
-    if is_ret_unlimited:
-        ret_line = "⏳ Срок хранения: <b>♾️ Анлим (Админ)</b>"
-    elif st["retention_active"]:
-        until_dt = _format_dt(st["retention_until"]).split()[0]
-        rem_days = max(1, (st["retention_until"] - int(_time.time()) + 86399) // 86400)
-        ret_line = f"⏳ Защита от удаления: до <b>{until_dt}</b> ({rem_days} дн., макс. {config.retention_max_months} мес.)"
-    else:
-        ret_line = f"⏳ Автоочистка сообщений и фото: <b>через {config.default_retention_days} дн.</b>"
-        if st["expiring_soon_count"] > 0:
-            ret_line += f"\n⚠️ В ближайшие 7 дней удалится сообщ.: <b>{st['expiring_soon_count']}</b>"
-
-    text = (
-        f"💾 <b>Хранилище {html.escape(config.brand_name)}</b>\n\n"
-        "<blockquote>"
-        f"{head_line}\n"
-        f"{extra_line}\n"
-        f"{ret_line}\n"
-        f"📁 Файлов на диске: <b>{st['files_count']}</b>\n"
-        f"• Обычные медиа: <b>{normal_str}</b>\n"
-        f"• Удалённые / одноразовые: <b>{imp_str}</b>"
-        "</blockquote>\n\n"
-        "<i>Тексты переписок не занимают квоту. Стикеры на диск не кэшируются.</i>"
-    )
-
-    buttons: list[list[InlineKeyboardButton]] = []
-    if not is_unlimited:
-        buttons.append(
-            [
-                InlineKeyboardButton(
-                    text=f"➕ Купить +1 ГБ · {config.storage_pack_1gb_stars} ⭐️",
-                    style="primary",
-                    callback_data="buy_storage:1",
-                )
-            ]
-        )
-    if st["can_extend_retention"]:
-        buttons.append(
-            [
-                InlineKeyboardButton(
-                    text=f"⏳ +1 мес без удаления · {config.retention_month_stars} ⭐️",
-                    style="primary",
-                    callback_data="buy_retention:1",
-                )
-            ]
-        )
-    if st["normal_bytes"] > 0:
-        buttons.append(
-            [
-                InlineKeyboardButton(
-                    text=f"🧹 Очистить обычные медиа ({normal_str})",
-                    callback_data="storage:cleanup_ask",
-                )
-            ]
-        )
-    buttons.append(
-        [
-            InlineKeyboardButton(text="📊 Статистика", callback_data="menu:stats"),
-            InlineKeyboardButton(text="🎛 Настройки", callback_data="menu:settings"),
-        ]
-    )
-    return text, InlineKeyboardMarkup(inline_keyboard=buttons)
-
-
-async def _usage_screen(
-    db: Database,
-    user_id: int,
-    config: Config,
-) -> tuple[str, InlineKeyboardMarkup]:
-    import time as _time
-    now = int(_time.time())
-    is_admin = user_id in config.admin_ids
-    is_unlimited = is_admin and config.admin_unlimited_storage
-    is_ret_unlimited = is_admin and config.admin_unlimited_retention
-    st = await db.get_storage_status(
-        user_id,
-        config.base_storage_bytes,
-        is_unlimited=is_unlimited,
-        retention_days=config.default_retention_days,
-        retention_month_days=config.retention_month_days,
-        retention_max_months=config.retention_max_months,
-        is_retention_unlimited=is_ret_unlimited,
-    )
-
-    used_str = _fmt_bytes(st["used_bytes"])
-    if is_unlimited:
-        gb_line = f"💾 Использовано: <b>{used_str}</b> (♾️ Анлим для админа)"
-        bar_line = "🛡 Сервер под защитой резерва диска"
-    else:
-        quota_str = _fmt_bytes(st["quota_bytes"])
-        rem_str = _fmt_bytes(st["remaining_bytes"])
-        bar = _progress_bar(st["percent"])
-        gb_line = f"💾 Использовано: <b>{used_str}</b> / <b>{quota_str}</b> ({st['percent']}%)"
-        bar_line = f"<code>[{bar}]</code> · свободно <b>{rem_str}</b>"
-
-    if is_ret_unlimited:
-        days_line = "⏳ Дни до удаления: <b>♾️ Анлим (Админ)</b>"
-    elif st["retention_active"]:
-        until_dt = _format_dt(st["retention_until"]).split()[0]
-        rem_days = max(1, (st["retention_until"] - now + 86399) // 86400)
-        days_line = f"⏳ Защита от удаления: до <b>{until_dt}</b> (осталось <b>{rem_days} дн.</b>)"
-    else:
-        oldest_ts = st.get("oldest_message_date", 0)
-        if oldest_ts > 0:
-            expire_at = oldest_ts + config.default_retention_days * 86400
-            days_left = max(0, (expire_at - now + 86399) // 86400)
-            days_line = (
-                f"⏳ До удаления старых записей: <b>{days_left} дн.</b> "
-                f"(срок {config.default_retention_days} дн.)"
-            )
-        else:
-            days_line = f"⏳ Срок хранения: <b>{config.default_retention_days} дн.</b> (архив пока пуст)"
-
-    text = (
-        f"📦 <b>Использование {html.escape(config.brand_name)}</b>\n\n"
-        "<blockquote>"
-        f"{gb_line}\n"
-        f"{bar_line}\n"
-        f"{days_line}"
-        "</blockquote>"
-    )
-
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=f"➕ Пополнить +1 ГБ · {config.storage_pack_1gb_stars} ⭐️",
-                    style="success",
-                    callback_data="buy_storage:1",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=f"⏳ Пополнить дни (+1 мес · {config.retention_month_stars} ⭐️)",
-                    style="primary",
-                    callback_data="buy_retention:1",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="✖️ Закрыть",
-                    callback_data="usage:close",
-                )
-            ],
-        ]
-    )
-    return text, kb
-
-
 async def _admin_panel(
     db: Database, config: Config
 ) -> tuple[str, InlineKeyboardMarkup]:
     users, pending_names = await db.list_allowed()
     buyers, revenue = await db.get_stars_revenue()
-    st_buys, st_revenue = await db.get_storage_revenue()
-    free_disk = shutil.disk_usage(config.media_dir).free
 
     admins_str = ", ".join(f"<code>{aid}</code>" for aid in sorted(config.admin_ids)) or "не заданы"
     lines = [
         f"👑 <b>Админ-панель {html.escape(config.brand_name)}</b>\n",
         "<blockquote>"
         f"🔑 Админы: {admins_str}\n"
-        f"💰 Доступ: <b>{config.access_price_stars} ⭐️</b> · +1 ГБ: <b>{config.storage_pack_1gb_stars} ⭐️</b> · +1 мес: <b>{config.retention_month_stars} ⭐️</b>\n"
-        f"🧾 Оплат доступа: <b>{buyers}</b> (<b>{revenue} ⭐️</b>) · Допы: <b>{st_buys}</b> (<b>{st_revenue} ⭐️</b>)\n"
-        f"🖥 Свободно на диске: <b>{_fmt_bytes(free_disk)}</b> (резерв {_fmt_bytes(config.min_server_free_bytes)})\n"
+        f"💰 Цена доступа: <b>{config.access_price_stars} ⭐️</b>\n"
+        f"🧾 Оплат доступа: <b>{buyers}</b> (итого <b>{revenue} ⭐️</b>)\n"
+        "☁️ Режим хранения: <b>без лимитов</b> (медиа в облаке Telegram)\n"
         f"👥 Пользователей с доступом: <b>{len(users) + len(pending_names)}</b>"
         "</blockquote>\n",
         "<b>Управление списком:</b>\n"
         "<blockquote>"
         "<code>/allow 123456789</code> или <code>/allow @username</code> — выдать доступ\n"
         "<code>/deny 123456789</code> или <code>/deny @username</code> — забрать доступ\n"
-        "<code>/addgb 123456789 1</code> — выдать пользователю +N ГБ\n"
-        "<code>/adddays 123456789 30</code> — продлить хранение на N дн.\n"
         "<i>Также можно переслать сообщение пользователя и ответить на него <code>/allow</code></i>"
         "</blockquote>",
     ]
@@ -767,148 +573,6 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
         )
         await callback.answer()
 
-    @router.callback_query(F.data == "buy_storage:1")
-    async def cb_buy_storage(callback: CallbackQuery, bot: Bot) -> None:
-        if callback.from_user is None or callback.message is None:
-            return
-        uid = callback.from_user.id
-        if not await db.has_access(uid, callback.from_user.username, config.admin_ids):
-            await callback.answer("Сначала активируйте доступ к боту", show_alert=True)
-            return
-        if (uid in config.admin_ids) and config.admin_unlimited_storage:
-            await callback.answer("Для администратора уже действует безлимит ГБ.", show_alert=True)
-            return
-
-        free_disk = shutil.disk_usage(config.media_dir).free
-        if free_disk < config.min_server_free_bytes + 1024 * 1024 * 1024:
-            await callback.answer(
-                "На сервере временно закончился резерв диска для новых ГБ.",
-                show_alert=True,
-            )
-            return
-
-        await bot.send_invoice(
-            chat_id=callback.message.chat.id,
-            title=f"+1 ГБ хранилища {config.brand_name}",
-            description=(
-                "Увеличивает ваш персональный лимит сохранения фото, видео, голосовых и кружков на +1 ГБ навсегда."
-            ),
-            payload=f"diath_storage:{uid}:1",
-            currency="XTR",
-            provider_token="",
-            prices=[
-                LabeledPrice(
-                    label="+1 ГБ медиахранилища",
-                    amount=config.storage_pack_1gb_stars,
-                )
-            ],
-        )
-        await callback.answer()
-
-    @router.callback_query(F.data.startswith("storage:"))
-    async def cb_storage_action(callback: CallbackQuery) -> None:
-        if callback.from_user is None or callback.data is None or callback.message is None:
-            return
-        uid = callback.from_user.id
-        if not await db.has_access(uid, callback.from_user.username, config.admin_ids):
-            await callback.answer("Требуется доступ", show_alert=True)
-            return
-
-        action = callback.data.split(":", 1)[1]
-        if action == "cleanup_ask":
-            kb = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [
-                        InlineKeyboardButton(
-                            text="✅ Да, удалить кэш обычных медиа",
-                            style="danger",
-                            callback_data="storage:cleanup_confirm",
-                        )
-                    ],
-                    [
-                        InlineKeyboardButton(
-                            text="✖️ Отмена",
-                            callback_data="storage:refresh",
-                        )
-                    ],
-                ]
-            )
-            if isinstance(callback.message, Message):
-                await callback.message.edit_text(
-                    "🧹 <b>Очистка обычных медиафайлов</b>\n\n"
-                    "<blockquote>Будут удалены локальные файлы только обычных (неудалённых и неодноразовых) сообщений. "
-                    "Тексты переписок, удалённые и одноразовые файлы останутся нетронутыми.</blockquote>",
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=kb,
-                )
-            await callback.answer()
-            return
-
-        if action == "cleanup_confirm":
-            removed, freed = await db.cleanup_user_normal_media(uid, media_dir=config.media_dir)
-            text, markup = await _storage_screen(db, uid, config)
-            if isinstance(callback.message, Message):
-                await callback.message.edit_text(
-                    f"✅ Освобождено: <b>{_fmt_bytes(freed)}</b> ({removed} файлов)\n\n{text}",
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=markup,
-                )
-            await callback.answer(f"Освобождено {_fmt_bytes(freed)}")
-            return
-
-        if action == "refresh":
-            text, markup = await _storage_screen(db, uid, config)
-            if isinstance(callback.message, Message):
-                await callback.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
-            await callback.answer()
-
-    @router.callback_query(F.data == "buy_retention:1")
-    async def cb_buy_retention(callback: CallbackQuery, bot: Bot) -> None:
-        if callback.from_user is None or callback.message is None:
-            return
-        uid = callback.from_user.id
-        if not await db.has_access(uid, callback.from_user.username, config.admin_ids):
-            await callback.answer("Сначала активируйте доступ к боту", show_alert=True)
-            return
-
-        is_ret_unl = (uid in config.admin_ids) and config.admin_unlimited_retention
-        st = await db.get_storage_status(
-            uid,
-            config.base_storage_bytes,
-            retention_days=config.default_retention_days,
-            retention_month_days=config.retention_month_days,
-            retention_max_months=config.retention_max_months,
-            is_retention_unlimited=is_ret_unl,
-        )
-        if is_ret_unl:
-            await callback.answer("Для администратора уже действует анлим.", show_alert=True)
-            return
-        if not st["can_extend_retention"]:
-            await callback.answer(
-                f"Достигнут лимит продления — максимум {config.retention_max_months} месяца подряд.",
-                show_alert=True,
-            )
-            return
-
-        await bot.send_invoice(
-            chat_id=callback.message.chat.id,
-            title=f"+1 месяц хранения {config.brand_name}",
-            description=(
-                f"Отключает автоочистку сообщений и фото старше {config.default_retention_days} дней "
-                f"на +{config.retention_month_days} дней (макс. до {config.retention_max_months} мес. вперёд)."
-            ),
-            payload=f"diath_retention:{uid}:1",
-            currency="XTR",
-            provider_token="",
-            prices=[
-                LabeledPrice(
-                    label="+1 месяц защиты от автоочистки",
-                    amount=config.retention_month_stars,
-                )
-            ],
-        )
-        await callback.answer()
-
     @router.pre_checkout_query()
     async def on_pre_checkout(query: PreCheckoutQuery) -> None:
         if query.currency != "XTR":
@@ -918,52 +582,12 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
         if parsed is None:
             await query.answer(ok=False, error_message="Некорректный платёжный запрос.")
             return
-
-        kind, qty = parsed
-        uid = query.from_user.id
-        if kind == "access":
-            if query.total_amount != config.access_price_stars:
-                await query.answer(ok=False, error_message="Цена изменилась. Запросите новый счёт.")
-                return
-            if await db.has_access(uid, query.from_user.username, config.admin_ids):
-                await query.answer(ok=False, error_message="Доступ уже активирован.")
-                return
-        elif kind == "storage":
-            if query.total_amount != config.storage_pack_1gb_stars * qty:
-                await query.answer(ok=False, error_message="Цена изменилась. Откройте /storage заново.")
-                return
-            if not await db.has_access(uid, query.from_user.username, config.admin_ids):
-                await query.answer(ok=False, error_message="Сначала активируйте доступ к боту.")
-                return
-            free_disk = shutil.disk_usage(config.media_dir).free
-            if free_disk < config.min_server_free_bytes + qty * 1024 * 1024 * 1024:
-                await query.answer(
-                    ok=False,
-                    error_message="На сервере недостаточно свободного места для расширения.",
-                )
-                return
-        elif kind == "retention":
-            if query.total_amount != config.retention_month_stars * qty:
-                await query.answer(ok=False, error_message="Цена изменилась. Откройте /storage заново.")
-                return
-            if not await db.has_access(uid, query.from_user.username, config.admin_ids):
-                await query.answer(ok=False, error_message="Сначала активируйте доступ к боту.")
-                return
-            is_ret_unl = (uid in config.admin_ids) and config.admin_unlimited_retention
-            st = await db.get_storage_status(
-                uid,
-                config.base_storage_bytes,
-                retention_days=config.default_retention_days,
-                retention_month_days=config.retention_month_days,
-                retention_max_months=config.retention_max_months,
-                is_retention_unlimited=is_ret_unl,
-            )
-            if not st["can_extend_retention"]:
-                await query.answer(
-                    ok=False,
-                    error_message=f"Достигнут максимум продления ({config.retention_max_months} мес.).",
-                )
-                return
+        if query.total_amount != config.access_price_stars:
+            await query.answer(ok=False, error_message="Цена изменилась. Запросите новый счёт.")
+            return
+        if await db.has_access(query.from_user.id, query.from_user.username, config.admin_ids):
+            await query.answer(ok=False, error_message="Доступ уже активирован.")
+            return
         await query.answer(ok=True)
 
     @router.message(F.chat.type == "private", F.successful_payment)
@@ -990,87 +614,9 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
         if sp.currency != "XTR":
             await _refund_and_warn("Некорректная валюта платежа.")
             return
-
-        parsed = _parse_stars_payload(sp.invoice_payload, user.id)
-        if parsed is None:
+        if _parse_stars_payload(sp.invoice_payload, user.id) is None:
             await _refund_and_warn("Некорректные данные платежа.")
             return
-
-        kind, qty = parsed
-        if kind == "retention":
-            if sp.total_amount != config.retention_month_stars * qty:
-                await _refund_and_warn("Сумма не совпадает с текущим тарифом.")
-                return
-            new_until = await db.extend_retention(
-                user_id=user.id,
-                add_days=config.retention_month_days * qty,
-                max_days=config.retention_max_months * config.retention_month_days,
-                stars_paid=sp.total_amount,
-                charge_id=sp.telegram_payment_charge_id,
-                source="stars",
-                enforce_max_cap=True,
-            )
-            if new_until is None:
-                await _refund_and_warn("Продление недоступно (превышен лимит 2 месяца).")
-                return
-            st_text, st_markup = await _storage_screen(db, user.id, config)
-            until_str = _format_dt(new_until).split()[0]
-            await message.answer(
-                f"🎉 <b>Оплата {sp.total_amount} ⭐️ прошла успешно!</b>\n"
-                f"Защита от автоудаления продлена до <b>{until_str}</b>.\n\n{st_text}",
-                parse_mode=ParseMode.HTML,
-                reply_markup=st_markup,
-            )
-            for admin_id in config.admin_ids:
-                if admin_id == user.id:
-                    continue
-                try:
-                    name, uname = _format_user(user)
-                    await bot.send_message(
-                        admin_id,
-                        f"⏳ <b>Продление хранения (+1 мес) за {sp.total_amount} ⭐️</b>\n"
-                        f"👤 Пользователь: {_sender_display(name, uname)} (<code>{user.id}</code>)",
-                        parse_mode=ParseMode.HTML,
-                    )
-                except Exception:
-                    pass
-            return
-
-        if kind == "storage":
-            if sp.total_amount != config.storage_pack_1gb_stars * qty:
-                await _refund_and_warn("Сумма не совпадает с текущим тарифом.")
-                return
-            credited = await db.add_storage_quota(
-                user_id=user.id,
-                added_bytes=qty * 1024 * 1024 * 1024,
-                stars_paid=sp.total_amount,
-                charge_id=sp.telegram_payment_charge_id,
-                source="stars",
-            )
-            if not credited:
-                return
-            st_text, st_markup = await _storage_screen(db, user.id, config)
-            await message.answer(
-                f"🎉 <b>Оплата {sp.total_amount} ⭐️ прошла успешно!</b>\n"
-                f"Начислено <b>+{qty} ГБ</b> к вашему хранилищу.\n\n{st_text}",
-                parse_mode=ParseMode.HTML,
-                reply_markup=st_markup,
-            )
-            for admin_id in config.admin_ids:
-                if admin_id == user.id:
-                    continue
-                try:
-                    name, uname = _format_user(user)
-                    await bot.send_message(
-                        admin_id,
-                        f"💾 <b>Покупка +{qty} ГБ за {sp.total_amount} ⭐️</b>\n"
-                        f"👤 Пользователь: {_sender_display(name, uname)} (<code>{user.id}</code>)",
-                        parse_mode=ParseMode.HTML,
-                    )
-                except Exception:
-                    pass
-            return
-
         if sp.total_amount != config.access_price_stars:
             await _refund_and_warn("Сумма доступа не совпадает с текущим тарифом.")
             return
@@ -1084,10 +630,9 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
         )
         if not granted:
             return
-        base_gb = max(1, config.base_storage_bytes // (1024 * 1024 * 1024))
         await message.answer(
             f"🎉 <b>Оплата {sp.total_amount} ⭐️ прошла успешно!</b>\n"
-            f"Доступ к {html.escape(config.brand_name)} активирован навсегда (включено <b>{base_gb} ГБ</b> хранилища).",
+            f"Доступ к {html.escape(config.brand_name)} активирован навсегда (без лимитов по ГБ и дням).",
             parse_mode=ParseMode.HTML,
         )
         await _send_start_screen(
@@ -1145,95 +690,6 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
             await _stats_text(db, uid, config.brand_name),
             parse_mode=ParseMode.HTML,
             reply_markup=_build_panel_nav_keyboard(is_admin=(uid in config.admin_ids)),
-        )
-
-    @router.message(Command("storage"), F.chat.type == "private")
-    async def cmd_storage(message: Message, bot: Bot) -> None:
-        if not await _require_access(message, bot):
-            return
-        uid = message.from_user.id if message.from_user else 0
-        text, markup = await _storage_screen(db, uid, config)
-        await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=markup)
-
-    @router.message(Command("usage"), F.chat.type == "private")
-    async def cmd_usage(message: Message, bot: Bot) -> None:
-        if not await _require_access(message, bot):
-            return
-        uid = message.from_user.id if message.from_user else 0
-        text, markup = await _usage_screen(db, uid, config)
-        await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=markup)
-
-    @router.callback_query(F.data == "usage:close")
-    async def cb_usage_close(callback: CallbackQuery) -> None:
-        if callback.message and isinstance(callback.message, Message):
-            try:
-                await callback.message.delete()
-            except Exception:
-                try:
-                    await callback.message.edit_reply_markup(reply_markup=None)
-                except Exception:
-                    pass
-        await callback.answer()
-
-    @router.message(Command("addgb"), F.chat.type == "private")
-    async def cmd_addgb(message: Message) -> None:
-        uid = message.from_user.id if message.from_user else 0
-        if uid not in config.admin_ids:
-            return
-        parts = (message.text or "").split()
-        if len(parts) < 3:
-            await message.answer(
-                "ℹ️ Использование: <code>/addgb 123456789 1</code>",
-                parse_mode=ParseMode.HTML,
-            )
-            return
-        target_id = _parse_int(parts[1])
-        gb = _parse_int(parts[2])
-        if target_id is None or gb is None or gb <= 0 or gb > 100:
-            await message.answer("⚠️ Укажите числовой User ID и количество ГБ (от 1 до 100).")
-            return
-        await db.add_storage_quota(
-            user_id=target_id,
-            added_bytes=gb * 1024 * 1024 * 1024,
-            stars_paid=0,
-            source="admin",
-            added_by=uid,
-        )
-        await message.answer(
-            f"✅ Пользователю <code>{target_id}</code> начислено <b>+{gb} ГБ</b>.",
-            parse_mode=ParseMode.HTML,
-        )
-
-    @router.message(Command("adddays"), F.chat.type == "private")
-    async def cmd_adddays(message: Message) -> None:
-        uid = message.from_user.id if message.from_user else 0
-        if uid not in config.admin_ids:
-            return
-        parts = (message.text or "").split()
-        if len(parts) < 3:
-            await message.answer(
-                "ℹ️ Использование: <code>/adddays 123456789 30</code>",
-                parse_mode=ParseMode.HTML,
-            )
-            return
-        target_id = _parse_int(parts[1])
-        days = _parse_int(parts[2])
-        if target_id is None or days is None or days <= 0 or days > 3650:
-            await message.answer("⚠️ Укажите числовой User ID и число дней (от 1 до 3650).")
-            return
-        new_until = await db.extend_retention(
-            user_id=target_id,
-            add_days=days,
-            max_days=config.retention_max_months * config.retention_month_days,
-            stars_paid=0,
-            source="admin",
-            added_by=uid,
-            enforce_max_cap=False,
-        )
-        until_str = _format_dt(new_until).split()[0] if new_until else "—"
-        await message.answer(
-            f"✅ Для пользователя <code>{target_id}</code> защита от автоудаления продлена на <b>+{days} дн.</b> (до <b>{until_str}</b>).",
-            parse_mode=ParseMode.HTML,
         )
 
     @router.message(Command("settings"), F.chat.type == "private")
@@ -1394,9 +850,6 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
                 parse_mode=ParseMode.HTML,
                 reply_markup=_build_panel_nav_keyboard(is_admin=is_admin),
             )
-        elif section == "storage":
-            text, markup = await _storage_screen(db, uid, config)
-            await callback.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=markup)
         elif section == "status":
             await callback.message.answer(
                 await _status_text(db, uid),
@@ -1512,101 +965,98 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
                 return
 
         media_info = extract_media_info(message)
-        is_unlimited = (conn.user_id in config.admin_ids) and config.admin_unlimited_storage
-        async with get_user_download_lock(conn.user_id):
-            st_quota = await db.get_storage_status(
-                conn.user_id,
-                config.base_storage_bytes,
-                is_unlimited=is_unlimited,
-            )
-            dl = await download_media_locally(
-                bot=bot,
-                info=media_info,
-                media_dir=config.media_dir,
-                connection_id=conn_id,
-                chat_id=message.chat.id,
-                message_id=message.message_id,
-                max_bytes=config.max_media_bytes,
-                remaining_quota_bytes=None if is_unlimited else st_quota["remaining_bytes"],
-                min_server_free_bytes=config.min_server_free_bytes,
-                cache_stickers=config.cache_stickers,
-            )
-            local_path = dl.local_path
+        is_sticker_skip = media_info.media_type == "sticker" and not config.cache_stickers
+        local_path: str | None = None
+        dl_size = 0
 
-            record = StoredMessage(
-                business_connection_id=conn_id,
-                chat_id=message.chat.id,
-                message_id=message.message_id,
-                chat_title=_format_chat_title(message),
-                sender_id=message.from_user.id if message.from_user else None,
-                sender_name=sender_name,
-                sender_username=sender_username,
-                is_outgoing=is_outgoing,
-                media_type=media_info.media_type,
-                text=text,
-                file_id=media_info.file_id,
-                file_unique_id=media_info.file_unique_id,
-                local_path=local_path,
-                has_protected_content=bool(message.has_protected_content),
-                message_date=int(message.date.timestamp()),
-                media_bytes=dl.size_bytes,
-            )
-            await db.save_message(record)
+        if media_info.media_type != "text" and not is_sticker_skip:
+            async with get_user_download_lock(conn.user_id):
+                dl = await download_media_locally(
+                    bot=bot,
+                    info=media_info,
+                    media_dir=config.media_dir,
+                    connection_id=conn_id,
+                    chat_id=message.chat.id,
+                    message_id=message.message_id,
+                    max_bytes=config.max_media_bytes,
+                    remaining_quota_bytes=None,
+                    min_server_free_bytes=config.min_server_free_bytes,
+                    cache_stickers=config.cache_stickers,
+                )
+                local_path = dl.local_path
+                dl_size = dl.size_bytes
 
-        if dl.skip_reason == "quota_exceeded" and await db.can_warn_quota(conn.user_id):
-            try:
-                warn_kb = InlineKeyboardMarkup(
-                    inline_keyboard=[
-                        [
-                            InlineKeyboardButton(
-                                text=f"➕ Купить +1 ГБ · {config.storage_pack_1gb_stars} ⭐️",
-                                style="primary",
-                                callback_data="buy_storage:1",
-                            )
-                        ],
-                        [
-                            InlineKeyboardButton(
-                                text="🧹 Очистить обычные медиа",
-                                callback_data="storage:cleanup_ask",
-                            )
-                        ],
-                    ]
-                )
-                await bot.send_message(
-                    conn.user_chat_id,
-                    f"⚠️ <b>Хранилище {html.escape(config.brand_name)} заполнено</b>\n\n"
-                    "<blockquote>Новые фото и видео временно не сохраняются на диск (текст переписок продолжает сохраняться). "
-                    f"Докупите <b>+1 ГБ за {config.storage_pack_1gb_stars} ⭐️</b> или очистите старый кэш обычных медиа.</blockquote>",
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=warn_kb,
-                )
-            except Exception:
-                pass
+        record = StoredMessage(
+            business_connection_id=conn_id,
+            chat_id=message.chat.id,
+            message_id=message.message_id,
+            chat_title=_format_chat_title(message),
+            sender_id=message.from_user.id if message.from_user else None,
+            sender_name=sender_name,
+            sender_username=sender_username,
+            is_outgoing=is_outgoing,
+            media_type=media_info.media_type,
+            text=text,
+            file_id=media_info.file_id,
+            file_unique_id=media_info.file_unique_id,
+            local_path=local_path,
+            has_protected_content=bool(message.has_protected_content),
+            message_date=int(message.date.timestamp()),
+            media_bytes=dl_size,
+        )
+        await db.save_message(record)
 
         settings = await db.get_settings(conn.user_id)
-        if (
+        is_protected_alert = (
             settings.auto_save_protected
             and message.has_protected_content
             and media_info.media_type != "text"
             and not is_outgoing
-        ):
+        )
+        should_offload_to_cloud = (
+            config.archive_media_to_cloud
+            and media_info.media_type != "text"
+            and not is_sticker_skip
+            and (not message.has_protected_content or is_protected_alert)
+        )
+        if should_offload_to_cloud and (local_path or media_info.file_id):
             label = MEDIA_LABELS.get(media_info.media_type, media_info.media_type)
-            header = (
-                f"⏳ <b>Одноразовое / защищённое медиа</b>\n"
-                f"👤 От: {_sender_display(sender_name, sender_username)}\n"
-                f"💬 Диалог: {html.escape(record.chat_title)}\n"
-                f"📦 Тип: {label} · {_format_dt(record.message_date)}"
-            )
+            if is_protected_alert:
+                header = (
+                    f"⏳ <b>Одноразовое / защищённое медиа</b>\n"
+                    f"👤 От: {_sender_display(sender_name, sender_username)}\n"
+                    f"💬 Диалог: {html.escape(record.chat_title)}\n"
+                    f"📦 Тип: {label} · {_format_dt(record.message_date)}"
+                )
+            else:
+                header = (
+                    f"☁️ <b>Медиа в облаке</b> · {html.escape(record.chat_title)}\n"
+                    f"👤 {_sender_display(sender_name, sender_username)} · {label} · {_format_dt(record.message_date)}"
+                )
             if text:
                 header += f"\n<blockquote>{html.escape(text)}</blockquote>"
-            await send_saved_media(
-                bot,
-                conn.user_chat_id,
-                media_info.media_type,
-                local_path,
-                media_info.file_id,
-                header,
-            )
+            try:
+                sent_msg = await send_saved_media(
+                    bot,
+                    conn.user_chat_id,
+                    media_info.media_type,
+                    local_path,
+                    media_info.file_id,
+                    header,
+                    disable_notification=not is_protected_alert,
+                )
+                cloud_fid = extract_media_info(sent_msg).file_id if sent_msg is not None else None
+                await db.update_message_cloud_backup(
+                    conn_id,
+                    message.chat.id,
+                    message.message_id,
+                    cloud_fid or media_info.file_id,
+                    clear_local_path=True,
+                )
+                if local_path:
+                    Path(local_path).unlink(missing_ok=True)
+            except Exception as exc:
+                logger.warning("Failed archiving media to Telegram cloud: %s", exc)
 
     @router.edited_business_message()
     async def on_edited_business_message(message: Message, bot: Bot) -> None:
@@ -1731,9 +1181,7 @@ async def _handle_owner_dot_command(
         if local_path is None and info.file_id:
             conn_rec = await db.get_connection(conn_id)
             owner_id = conn_rec.user_id if conn_rec else 0
-            is_unl = (owner_id in config.admin_ids) and config.admin_unlimited_storage
             async with get_user_download_lock(owner_id):
-                st_q = await db.get_storage_status(owner_id, config.base_storage_bytes, is_unlimited=is_unl)
                 dl_save = await download_media_locally(
                     bot=bot,
                     info=info,
@@ -1742,7 +1190,7 @@ async def _handle_owner_dot_command(
                     chat_id=message.chat.id,
                     message_id=target.message_id,
                     max_bytes=config.max_media_bytes,
-                    remaining_quota_bytes=None if is_unl else st_q["remaining_bytes"],
+                    remaining_quota_bytes=None,
                     min_server_free_bytes=config.min_server_free_bytes,
                     cache_stickers=False,
                 )

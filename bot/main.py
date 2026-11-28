@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import datetime as dt
-import html
 import logging
 import sys
 
@@ -16,8 +14,6 @@ from aiogram.types import (
     BotCommand,
     BotCommandScopeChat,
     FSInputFile,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
     InputProfilePhotoStatic,
     MenuButtonWebApp,
     WebAppInfo,
@@ -89,8 +85,6 @@ async def _sync_bot_profile(bot: Bot, config: Config) -> None:
         BotCommand(command="command", description="Список команд DiaTh"),
         BotCommand(command="status", description="Статус Telegram Business"),
         BotCommand(command="stats", description="Статистика диалогов"),
-        BotCommand(command="usage", description="Использование ГБ и дни до удаления"),
-        BotCommand(command="storage", description="Хранилище и покупка +1 ГБ"),
         BotCommand(command="settings", description="Настройки перехвата"),
     ]
     await bot.set_my_commands(user_commands)
@@ -100,8 +94,6 @@ async def _sync_bot_profile(bot: Bot, config: Config) -> None:
         BotCommand(command="admin", description="Админ-панель и список доступа"),
         BotCommand(command="allow", description="Выдать доступ: /allow ID или @user"),
         BotCommand(command="deny", description="Забрать доступ: /deny ID или @user"),
-        BotCommand(command="addgb", description="Выдать ГБ: /addgb ID GB"),
-        BotCommand(command="adddays", description="Продлить срок: /adddays ID дн"),
     ]
     for admin_id in config.admin_ids:
         try:
@@ -111,6 +103,7 @@ async def _sync_bot_profile(bot: Bot, config: Config) -> None:
             )
         except Exception as exc:
             logger.warning("Could not set admin commands for %s: %s", admin_id, exc)
+
 
 async def _sync_menu_button(bot: Bot, config: Config, last_url: str = "") -> str:
     """Update Telegram Mini App menu button when an HTTPS tunnel URL appears or changes."""
@@ -141,65 +134,11 @@ async def _watch_menu_button_url(bot: Bot, config: Config, initial_url: str) -> 
         last_url = await _sync_menu_button(bot, config, last_url)
 
 
-async def _retention_cleanup_loop(bot: Bot, db: Database, config: Config) -> None:
-    """Periodically purge messages/media older than default_retention_days and warn expiring passes."""
-    await asyncio.sleep(30)
-    exempt = config.admin_ids if config.admin_unlimited_retention else frozenset()
-    while True:
-        try:
-            del_msgs, del_files, freed = await db.purge_expired_messages(
-                retention_days=config.default_retention_days,
-                exempt_user_ids=exempt,
-                media_dir=config.media_dir,
-            )
-            if del_msgs or del_files:
-                logger.info(
-                    "Retention cleanup (>%sd): removed %s messages, %s files (%s bytes)",
-                    config.default_retention_days,
-                    del_msgs,
-                    del_files,
-                    freed,
-                )
-
-            expiring = await db.list_expiring_retention_passes(within_sec=3 * 86400)
-            for item in expiring:
-                until_str = dt.datetime.fromtimestamp(item["retention_until"]).strftime("%d.%m.%Y")
-                kb = InlineKeyboardMarkup(
-                    inline_keyboard=[
-                        [
-                            InlineKeyboardButton(
-                                text=f"⏳ Продлить +1 мес · {config.retention_month_stars} ⭐️",
-                                style="primary",
-                                callback_data="buy_retention:1",
-                            )
-                        ]
-                    ]
-                )
-                try:
-                    await bot.send_message(
-                        item["user_chat_id"],
-                        f"⏳ <b>Срок защиты архива {html.escape(config.brand_name)} истекает {until_str}</b>\n\n"
-                        f"<blockquote>После окончания срока сообщения и фото старше <b>{config.default_retention_days} дней</b> "
-                        f"будут удалены автоматически. Продлите защиту на +1 месяц за {config.retention_month_stars} ⭐️.</blockquote>",
-                        parse_mode=ParseMode.HTML,
-                        reply_markup=kb,
-                    )
-                except Exception as exc:
-                    logger.warning("Failed sending retention reminder to %s: %s", item["user_id"], exc)
-        except Exception as exc:
-            logger.warning("Retention cleanup iteration failed: %s", exc)
-        await asyncio.sleep(21600)
-
-
 async def run_bot() -> None:
-    """Initialize DB, optional web server, bot session, profile, and start polling."""
+    """Initialize DB, bot session, optional web server, profile, and start polling."""
     config = load_config()
     db = Database(config.db_path)
     await db.connect()
-
-    web_runner: web.AppRunner | None = None
-    if config.web_enabled:
-        web_runner = await start_web_server(config, db)
 
     session = AiohttpSession(proxy=config.proxy_url) if config.proxy_url else AiohttpSession()
     bot = Bot(
@@ -208,9 +147,12 @@ async def run_bot() -> None:
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
 
+    web_runner: web.AppRunner | None = None
+    if config.web_enabled:
+        web_runner = await start_web_server(config, db, bot=bot)
+
     bot_username_ref: dict[str, str] = {"username": ""}
     menu_watcher: asyncio.Task[None] | None = None
-    retention_watcher: asyncio.Task[None] | None = None
     try:
         while True:
             try:
@@ -238,8 +180,6 @@ async def run_bot() -> None:
             if not config.web_base_url.startswith("https://"):
                 menu_watcher = asyncio.create_task(_watch_menu_button_url(bot, config, last_menu_url))
 
-        retention_watcher = asyncio.create_task(_retention_cleanup_loop(bot, db, config))
-
         dp = Dispatcher()
         dp.include_router(create_router(config, db, bot_username_ref))
 
@@ -249,12 +189,9 @@ async def run_bot() -> None:
         if menu_watcher is not None:
             menu_watcher.cancel()
             await asyncio.gather(menu_watcher, return_exceptions=True)
-        if retention_watcher is not None:
-            retention_watcher.cancel()
-            await asyncio.gather(retention_watcher, return_exceptions=True)
-        await bot.session.close()
         if web_runner is not None:
             await web_runner.cleanup()
+        await bot.session.close()
         await db.close()
 
 

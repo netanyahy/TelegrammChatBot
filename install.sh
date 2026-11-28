@@ -152,17 +152,11 @@ configure_env() {
 
     BOT_BRAND="$(prompt "Название бренда бота" "DiaTh")"
     ACCESS_PRICE_STARS="$(prompt "Цена доступа в Telegram Stars" "15")"
-    BASE_STORAGE_GB="$(prompt "Базовая квота диска на пользователя (ГБ)" "1")"
-    STORAGE_PACK_1GB_STARS="$(prompt "Цена +1 ГБ в Stars" "10")"
-    DEFAULT_RETENTION_DAYS="$(prompt "Автоочистка старых сообщений/фото (дней)" "45")"
-    RETENTION_MONTH_STARS="$(prompt "Цена продления хранения на +1 мес (Stars)" "30")"
     PROXY_URL="$(prompt "SOCKS5/HTTP прокси (Enter если не нужен, например socks5://127.0.0.1:1080)" "")"
     WEB_BASE_URL="$(prompt "HTTPS-домен для Mini App (Enter если пока без домена)" "")"
     WEB_SECRET="$(.venv/bin/python -c 'import secrets; print(secrets.token_hex(32))')"
 
-    export BOT_TOKEN ADMIN_IDS BOT_BRAND ACCESS_PRICE_STARS BASE_STORAGE_GB \
-           STORAGE_PACK_1GB_STARS DEFAULT_RETENTION_DAYS RETENTION_MONTH_STARS \
-           PROXY_URL WEB_BASE_URL WEB_SECRET
+    export BOT_TOKEN ADMIN_IDS BOT_BRAND ACCESS_PRICE_STARS PROXY_URL WEB_BASE_URL WEB_SECRET
 
     .venv/bin/python - <<'PY'
 import os
@@ -174,16 +168,9 @@ lines = [
     f"BOT_BRAND={os.environ['BOT_BRAND']}",
     f"ADMIN_IDS={os.environ['ADMIN_IDS']}",
     f"ACCESS_PRICE_STARS={os.environ['ACCESS_PRICE_STARS']}",
-    f"BASE_STORAGE_GB={os.environ['BASE_STORAGE_GB']}",
-    f"STORAGE_PACK_1GB_STARS={os.environ['STORAGE_PACK_1GB_STARS']}",
-    "MIN_SERVER_FREE_GB=6",
-    "ADMIN_UNLIMITED_STORAGE=true",
+    "ARCHIVE_MEDIA_TO_CLOUD=true",
+    "MIN_SERVER_FREE_GB=4",
     "CACHE_STICKERS=false",
-    f"DEFAULT_RETENTION_DAYS={os.environ['DEFAULT_RETENTION_DAYS']}",
-    "RETENTION_MONTH_DAYS=30",
-    f"RETENTION_MONTH_STARS={os.environ['RETENTION_MONTH_STARS']}",
-    "RETENTION_MAX_MONTHS=2",
-    "ADMIN_UNLIMITED_RETENTION=true",
     "WEB_ENABLED=true",
     "WEB_HOST=127.0.0.1",
     "WEB_PORT=8080",
