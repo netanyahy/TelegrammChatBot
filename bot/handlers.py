@@ -42,10 +42,7 @@ logger = logging.getLogger(__name__)
 
 MAX_SPAM_COUNT = 20
 _MAX_MUTE_DAYS = 3650
-_ANTIMUTE_NOTICE_COOLDOWN_SEC = 15.0
-_antimute_notice_ts: dict[tuple[str, int], float] = {}
 _MUTE_DUR_RE = re.compile(r"^(\d+)\s*([dhmдчм])?$", re.IGNORECASE)
-_AMUTE_PM_RE = re.compile(r"^\.(?:amute)(?:\s+(?:on|off|вкл|выкл))?$", re.IGNORECASE)
 
 MEDIA_LABELS: dict[str, str] = {
     "text": "💬 Текст",
@@ -95,17 +92,13 @@ def parse_spam_args(raw_text: str, reply_text: str | None = None) -> tuple[int, 
     return count, body[:4096]
 
 
-def parse_mute_args(raw_text: str) -> tuple[bool, int | None, str | None] | None:
-    """Parse '.mute [duration]' or '.mutea [duration]' into (strong, seconds, label)."""
+def parse_mute_args(raw_text: str) -> tuple[int | None, str | None] | None:
+    """Parse '.mute [duration]' into (seconds, label), or None if invalid."""
     parts = raw_text.strip().split()
-    if not parts:
+    if not parts or parts[0].lower() != ".mute":
         return None
-    cmd = parts[0].lower()
-    if cmd not in {".mute", ".mutea"}:
-        return None
-    strong = cmd == ".mutea"
     if len(parts) == 1:
-        return strong, None, None
+        return None, None
     if len(parts) > 2:
         return None
     m = _MUTE_DUR_RE.match(parts[1])
@@ -118,15 +111,15 @@ def parse_mute_args(raw_text: str) -> tuple[bool, int | None, str | None] | None
     if unit in {"d", "д"}:
         if val > _MAX_MUTE_DAYS:
             return None
-        return strong, val * 86400, f"{val} дн."
+        return val * 86400, f"{val} дн."
     if unit in {"h", "ч"}:
         if val > _MAX_MUTE_DAYS * 24:
             return None
-        return strong, val * 3600, f"{val} ч."
+        return val * 3600, f"{val} ч."
     if unit in {"m", "м"}:
         if val > _MAX_MUTE_DAYS * 24 * 60:
             return None
-        return strong, val * 60, f"{val} мин."
+        return val * 60, f"{val} мин."
     return None
 
 
@@ -149,20 +142,7 @@ def _build_unmute_keyboard(owner_user_id: int, chat_id: int, conn_id: str) -> In
     )
 
 
-def _build_mute_notice_html(
-    strong: bool, duration_label: str | None, expires_at: int | None
-) -> str:
-    if strong:
-        if duration_label and expires_at is not None:
-            return (
-                f"🛡 <b>Ваш собеседник в усиленном муте на {duration_label}.</b>\n"
-                f"До {_format_dt(expires_at)} он не сможет писать (включая Анти Мут и правки), "
-                "бот будет удалять его сообщения."
-            )
-        return (
-            "🛡 <b>Ваш собеседник в усиленном муте бессрочно.</b>\n"
-            "Он больше не сможет писать (включая Анти Мут и правки), бот будет удалять его сообщения."
-        )
+def _build_mute_notice_html(duration_label: str | None, expires_at: int | None) -> str:
     if duration_label and expires_at is not None:
         return (
             f"🔇 <b>Ваш собеседник в муте на {duration_label}.</b>\n"
@@ -296,12 +276,6 @@ def _build_settings_keyboard(s: UserSettings) -> InlineKeyboardMarkup:
                 )
             ],
             [
-                InlineKeyboardButton(
-                    text=f"{mark(s.antimute_enabled)} 🔴 Анти Мут (внутри DiaTh)",
-                    callback_data="toggle:antimute_enabled",
-                )
-            ],
-            [
                 InlineKeyboardButton(text="📊 Статистика", callback_data="menu:stats"),
                 InlineKeyboardButton(text="⌘ Команды", callback_data="menu:commands"),
             ],
@@ -335,7 +309,6 @@ def _commands_text(brand: str) -> str:
         "/status — Состояние подключения Telegram Business\n"
         "/stats — Сводка по перехваченным событиям\n"
         "/settings — Переключатели логов и автосейва\n"
-        "/amute — Вкл/выкл режим Анти Мут\n"
         "/command — Справка по командам"
         "</blockquote>\n\n"
         "<b>Скрытые команды в ваших диалогах:</b>\n"
@@ -345,9 +318,7 @@ def _commands_text(brand: str) -> str:
         "<code>.stats</code> — статистика переписки по конкретному диалогу\n"
         "<code>.spam &lt;N&gt; &lt;текст&gt;</code> — отправить сообщение N раз (до 20)\n"
         "<code>.mute</code> / <code>.mute &lt;дни|12h|30m&gt;</code> — мут собеседника (удаление входящих) с кнопкой «Размутить»\n"
-        "<code>.mutea</code> / <code>.mutea &lt;дни&gt;</code> — усиленный мут (бьёт через Анти Мут и удаляет правки)\n"
-        "<code>.unmute</code> — снять мут с собеседника\n"
-        "<code>.amute</code> — вкл/выкл режим Анти Мут (защита от обычного <code>.mute</code> внутри DiaTh)"
+        "<code>.unmute</code> — снять мут с собеседника"
         "</blockquote>"
     )
 
@@ -813,36 +784,6 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
         uid = message.from_user.id if message.from_user else 0
         await _send_web_link(bot, message.chat.id, uid, config)
 
-    async def _apply_amute_for_user(uid: int, raw_text: str) -> bool:
-        parts = (raw_text or "").strip().split(maxsplit=1)
-        arg = parts[1].strip().lower() if len(parts) > 1 else ""
-        if arg in {"on", "вкл", "1", "true"}:
-            return (await db.set_antimute(uid, True)).antimute_enabled
-        if arg in {"off", "выкл", "0", "false"}:
-            return (await db.set_antimute(uid, False)).antimute_enabled
-        return (await db.toggle_setting(uid, "antimute_enabled")).antimute_enabled
-
-    def _amute_status_html(enabled: bool) -> str:
-        if enabled:
-            return (
-                "🔴 <b>Режим Анти Мут включён.</b>\n"
-                "<blockquote>Внутри DiaTh обычная команда <code>.mute</code> от других пользователей не будет удалять ваши сообщения "
-                "(работает даже если Telegram Business на этом аккаунте не подключён). "
-                "Против усиленного <code>.mutea</code> или сторонних ботов Анти Мут не действует.</blockquote>"
-            )
-        return "⚪️ <b>Режим Анти Мут выключен.</b>"
-
-    @router.message(Command("amute"), F.chat.type == "private")
-    @router.message(F.chat.type == "private", F.text.regexp(_AMUTE_PM_RE))
-    async def cmd_amute(message: Message, bot: Bot) -> None:
-        if not await _require_access(message, bot):
-            return
-        uid = message.from_user.id if message.from_user else 0
-        if uid <= 0:
-            return
-        enabled = await _apply_amute_for_user(uid, message.text or "")
-        await message.answer(_amute_status_html(enabled), parse_mode=ParseMode.HTML)
-
     @router.message(Command("admin", "users", "allowlist"), F.chat.type == "private")
     async def cmd_admin(message: Message) -> None:
         uid = message.from_user.id if message.from_user else 0
@@ -1140,7 +1081,7 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
 
         if is_outgoing and text:
             cmd = text.strip().split()[0].lower()
-            if cmd in {".save", ".info", ".stats", ".spam", ".mute", ".mutea", ".unmute", ".amute"}:
+            if cmd in {".save", ".info", ".stats", ".spam", ".mute", ".unmute"}:
                 await _handle_owner_dot_command(
                     bot, db, config, conn.user_chat_id, conn_id, message, cmd, conn.can_reply
                 )
@@ -1153,46 +1094,16 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
                 owner_user_id=conn.user_id,
             )
             if mute is not None:
-                peer_uid = message.from_user.id if message.from_user else message.chat.id
-                blocked_by_antimute = False
-                if not mute.strong and peer_uid > 0:
-                    blocked_by_antimute = await db.is_antimute_enabled(peer_uid)
-
-                if blocked_by_antimute:
-                    now_mono = time.monotonic()
-                    notice_key = (conn_id, message.chat.id)
-                    if now_mono - _antimute_notice_ts.get(notice_key, 0.0) >= _ANTIMUTE_NOTICE_COOLDOWN_SEC:
-                        _antimute_notice_ts[notice_key] = now_mono
-                        peer_conns = await db.get_user_connections(peer_uid)
-                        peer_conn = next((c for c in peer_conns if c.is_enabled and c.can_reply), None)
-                        try:
-                            if peer_conn is not None:
-                                await bot.send_message(
-                                    chat_id=conn.user_id,
-                                    text="🔴 Режим Анти Мут работает",
-                                    business_connection_id=peer_conn.connection_id,
-                                    parse_mode=None,
-                                )
-                            elif conn.can_reply:
-                                await bot.send_message(
-                                    chat_id=message.chat.id,
-                                    text="🔴 Режим Анти Мут работает",
-                                    business_connection_id=conn_id,
-                                    parse_mode=None,
-                                )
-                        except Exception as exc:
-                            logger.debug("Could not send antimute notice: %s", exc)
-                else:
-                    try:
-                        await bot.delete_business_messages(conn_id, [message.message_id])
-                    except Exception as exc:
-                        logger.warning(
-                            "Failed deleting muted message %s in chat %s: %s",
-                            message.message_id,
-                            message.chat.id,
-                            exc,
-                        )
-                    return
+                try:
+                    await bot.delete_business_messages(conn_id, [message.message_id])
+                except Exception as exc:
+                    logger.warning(
+                        "Failed deleting muted message %s in chat %s: %s",
+                        message.message_id,
+                        message.chat.id,
+                        exc,
+                    )
+                return
 
         media_info = extract_media_info(message)
         is_sticker_skip = media_info.media_type == "sticker" and not config.cache_stickers
@@ -1301,18 +1212,6 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
 
         settings = await db.get_settings(conn.user_id)
         is_outgoing = bool(message.from_user and message.from_user.id == conn.user_id)
-        if not is_outgoing:
-            mute = await db.get_active_mute(
-                conn_id,
-                message.chat.id,
-                owner_user_id=conn.user_id,
-            )
-            if mute is not None and mute.strong:
-                try:
-                    await bot.delete_business_messages(conn_id, [message.message_id])
-                except Exception as exc:
-                    logger.warning("Failed deleting strong-muted edited msg %s: %s", message.message_id, exc)
-                return
         if settings.ignore_own_actions and is_outgoing:
             return
 
@@ -1402,7 +1301,7 @@ async def _handle_owner_dot_command(
     cmd: str,
     can_reply: bool = True,
 ) -> None:
-    """Process owner dot-commands (.save, .info, .stats, .spam, .mute, .mutea, .unmute, .amute)."""
+    """Process owner dot-commands (.save, .info, .stats, .spam, .mute, .unmute)."""
     if cmd == ".save":
         target = message.reply_to_message
         if target is None:
@@ -1533,17 +1432,17 @@ async def _handle_owner_dot_command(
             if idx + 1 < count:
                 await asyncio.sleep(0.35)
 
-    elif cmd in {".mute", ".mutea"}:
+    elif cmd == ".mute":
         parsed_mute = parse_mute_args(message.text or message.caption or "")
         if parsed_mute is None:
             await bot.send_message(
                 owner_chat_id,
-                "ℹ️ Формат: <code>.mute</code> (навсегда) или <code>.mute 7</code> (на 7 дней, либо <code>12h</code> / <code>30m</code>). Аналогично <code>.mutea</code>.",
+                "ℹ️ Формат: <code>.mute</code> (навсегда) или <code>.mute 7</code> (на 7 дней, либо <code>12h</code> / <code>30m</code>).",
                 parse_mode=ParseMode.HTML,
             )
             return
 
-        strong, dur_sec, dur_label = parsed_mute
+        dur_sec, dur_label = parsed_mute
         try:
             await bot.delete_business_messages(conn_id, [message.message_id])
         except (TelegramBadRequest, TelegramForbiddenError) as exc:
@@ -1566,12 +1465,10 @@ async def _handle_owner_dot_command(
             connection_id=conn_id,
             chat_id=message.chat.id,
             owner_user_id=conn.user_id,
-            strong=strong,
             expires_at=expires_at,
         )
-        _antimute_notice_ts.pop((conn_id, message.chat.id), None)
 
-        notice_html = _build_mute_notice_html(strong, dur_label, expires_at)
+        notice_html = _build_mute_notice_html(dur_label, expires_at)
         unmute_kb = _build_unmute_keyboard(conn.user_id, message.chat.id, conn_id)
         if can_reply:
             try:
@@ -1604,7 +1501,6 @@ async def _handle_owner_dot_command(
             message.chat.id,
             owner_user_id=conn.user_id if conn else None,
         )
-        _antimute_notice_ts.pop((conn_id, message.chat.id), None)
         if not removed:
             await bot.send_message(
                 owner_chat_id,
@@ -1628,45 +1524,3 @@ async def _handle_owner_dot_command(
             f"🔊 Собеседник в диалоге {html.escape(_format_chat_title(message))} размучен.",
             parse_mode=ParseMode.HTML,
         )
-
-    elif cmd == ".amute":
-        try:
-            await bot.delete_business_messages(conn_id, [message.message_id])
-        except Exception:
-            pass
-        conn = await db.get_connection(conn_id)
-        if conn is None:
-            return
-        parts = (message.text or message.caption or "").strip().split(maxsplit=1)
-        arg = parts[1].strip().lower() if len(parts) > 1 else ""
-        if arg in {"on", "вкл", "1", "true"}:
-            settings = await db.set_antimute(conn.user_id, True)
-        elif arg in {"off", "выкл", "0", "false"}:
-            settings = await db.set_antimute(conn.user_id, False)
-        else:
-            settings = await db.toggle_setting(conn.user_id, "antimute_enabled")
-
-        if settings.antimute_enabled:
-            if can_reply:
-                try:
-                    await bot.send_message(
-                        chat_id=message.chat.id,
-                        text="🔴 Режим Анти Мут работает",
-                        business_connection_id=conn_id,
-                        parse_mode=None,
-                    )
-                except Exception as exc:
-                    logger.debug("Could not send .amute chat status: %s", exc)
-            await bot.send_message(
-                owner_chat_id,
-                "🔴 <b>Режим Анти Мут включён.</b>\n"
-                "<blockquote>Внутри DiaTh обычная команда <code>.mute</code> от других пользователей не будет удалять ваши сообщения. "
-                "Против усиленного <code>.mutea</code> или сторонних ботов Анти Мут не действует.</blockquote>",
-                parse_mode=ParseMode.HTML,
-            )
-        else:
-            await bot.send_message(
-                owner_chat_id,
-                "⚪️ <b>Режим Анти Мут выключен.</b>",
-                parse_mode=ParseMode.HTML,
-            )
