@@ -18,10 +18,13 @@ from bot.banner import render_avatar_jpg, render_status_banner
 from bot.config import Config
 from bot.db import Database, StoredMessage
 from bot.handlers import (
+    _admin_edit_user_panel,
+    _admin_panel,
     _build_unmute_keyboard,
     _build_welcome_keyboard,
     _parse_stars_payload,
     create_router,
+    parse_allow_args,
     parse_mute_args,
     parse_spam_args,
 )
@@ -396,6 +399,65 @@ async def _run_checks() -> None:
                 fake_bot,
             )
             assert await db.get_active_mute("conn_mute_test", 777, owner_user_id=333) is None
+
+            # 4) Timed /allow & admin panel expiry editing
+            assert parse_allow_args("@friend") == ("@friend", None, None)
+            assert parse_allow_args("@friend 7") == ("@friend", 7 * 86400, "7 дн.")
+            assert parse_allow_args("12345 12h") == ("12345", 12 * 3600, "12 ч.")
+            assert parse_allow_args("@friend 2w") == ("@friend", 14 * 86400, "2 нед.")
+            assert parse_allow_args("@friend навсегда") == ("@friend", None, "навсегда")
+            assert parse_allow_args("@friend 0") is None
+
+            exp_1h = int(time.time()) + 3600
+            await db.grant_username_access("@tempuser", added_by=999, expires_at=exp_1h, set_expiry=True)
+            p_entry = await db.get_allowed_entry("name", "tempuser")
+            assert p_entry is not None and p_entry.expires_at == exp_1h
+            assert await db.has_access(888, "tempuser", cfg.admin_ids) is True
+            u_entry = await db.get_allowed_entry("id", 888)
+            assert u_entry is not None and u_entry.expires_at == exp_1h
+
+            assert await db.update_access_expiry("id", 888, extend_seconds=86400) is True
+            u_ext = await db.get_allowed_entry("id", 888)
+            assert u_ext is not None and u_ext.expires_at is not None and u_ext.expires_at >= exp_1h + 86400
+
+            adm_txt, adm_kb = await _admin_panel(db, cfg)
+            assert "⏳ до" in adm_txt
+            assert any(
+                btn.callback_data == "adm:edit:id:888"
+                for row in adm_kb.inline_keyboard
+                for btn in row
+            )
+            edit_card = await _admin_edit_user_panel(db, "id", "888")
+            assert edit_card is not None and "Доступ пользователя" in edit_card[0]
+
+            adm_cb_handler = next(
+                h.callback for h in router.callback_query.handlers if h.callback.__name__ == "cb_admin_edit"
+            )
+            await adm_cb_handler(
+                SimpleNamespace(
+                    from_user=SimpleNamespace(id=444, username="other"),
+                    data="adm:set:id:888:perm",
+                    message=None,
+                    answer=_fake_cb_answer,
+                )
+            )
+            assert (await db.get_allowed_entry("id", 888)).expires_at is not None  # non-admin rejected
+            await adm_cb_handler(
+                SimpleNamespace(
+                    from_user=SimpleNamespace(id=999, username="admin"),
+                    data="adm:set:id:888:perm",
+                    message=None,
+                    answer=_fake_cb_answer,
+                )
+            )
+            assert (await db.get_allowed_entry("id", 888)).expires_at is None
+
+            # Expired access automatically revokes & bumps token_version
+            v_before = await db.get_token_version(888)
+            await db.update_access_expiry("id", 888, expires_at=int(time.time()) - 10)
+            assert await db.has_access(888, "tempuser", cfg.admin_ids) is False
+            assert await db.get_token_version(888) > v_before
+            assert await db.get_allowed_entry("id", 888) is None
         finally:
             await db.close()
 

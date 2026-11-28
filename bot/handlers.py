@@ -34,15 +34,26 @@ from aiogram.types import (
 
 from .banner import render_status_banner
 from .config import Config
-from .db import Database, StoredMessage, UserSettings
+from .db import AllowedUser, AllowedUsername, Database, StoredMessage, UserSettings
 from .media import DownloadResult, download_media_locally, extract_media_info, get_user_download_lock, send_saved_media
 from .web import create_auth_token, resolve_web_url
 
 logger = logging.getLogger(__name__)
 
 MAX_SPAM_COUNT = 20
-_MAX_MUTE_DAYS = 3650
-_MUTE_DUR_RE = re.compile(r"^(\d+)\s*([dhmдчм])?$", re.IGNORECASE)
+_MAX_DURATION_DAYS = 3650
+_DURATION_RE = re.compile(r"^(\d+)\s*([wdhmндчм])?$", re.IGNORECASE)
+_PERMANENT_TOKENS = frozenset({"forever", "perm", "inf", "навсегда", "вечно", "бессрочно"})
+_ADMIN_PRESETS: dict[str, tuple[int | None, bool, str]] = {
+    "add1d": (86400, True, "+1 дн."),
+    "add7d": (7 * 86400, True, "+7 дн."),
+    "add30d": (30 * 86400, True, "+30 дн."),
+    "1h": (3600, False, "1 ч."),
+    "1d": (86400, False, "1 дн."),
+    "7d": (7 * 86400, False, "7 дн."),
+    "30d": (30 * 86400, False, "30 дн."),
+    "perm": (None, False, "♾ Навсегда"),
+}
 
 MEDIA_LABELS: dict[str, str] = {
     "text": "💬 Текст",
@@ -92,6 +103,34 @@ def parse_spam_args(raw_text: str, reply_text: str | None = None) -> tuple[int, 
     return count, body[:4096]
 
 
+def parse_duration_token(token: str) -> tuple[int, str] | None:
+    """Parse duration like '7', '7d', '12h', '30m', '2w' into (seconds, label)."""
+    m = _DURATION_RE.match(token.strip())
+    if not m:
+        return None
+    val = int(m.group(1))
+    unit = (m.group(2) or "d").lower()
+    if val <= 0:
+        return None
+    if unit in {"w", "н"}:
+        if val * 7 > _MAX_DURATION_DAYS:
+            return None
+        return val * 7 * 86400, f"{val} нед."
+    if unit in {"d", "д"}:
+        if val > _MAX_DURATION_DAYS:
+            return None
+        return val * 86400, f"{val} дн."
+    if unit in {"h", "ч"}:
+        if val > _MAX_DURATION_DAYS * 24:
+            return None
+        return val * 3600, f"{val} ч."
+    if unit in {"m", "м"}:
+        if val > _MAX_DURATION_DAYS * 24 * 60:
+            return None
+        return val * 60, f"{val} мин."
+    return None
+
+
 def parse_mute_args(raw_text: str) -> tuple[int | None, str | None] | None:
     """Parse '.mute [duration]' into (seconds, label), or None if invalid."""
     parts = raw_text.strip().split()
@@ -101,26 +140,24 @@ def parse_mute_args(raw_text: str) -> tuple[int | None, str | None] | None:
         return None, None
     if len(parts) > 2:
         return None
-    m = _MUTE_DUR_RE.match(parts[1])
-    if not m:
+    return parse_duration_token(parts[1])
+
+
+def parse_allow_args(raw_args: str) -> tuple[str, int | None, str | None] | None:
+    """Parse '<target> [duration]' after /allow into (target, seconds_or_none, label_or_none)."""
+    parts = raw_args.strip().split()
+    if not parts or len(parts) > 2:
         return None
-    val = int(m.group(1))
-    unit = (m.group(2) or "d").lower()
-    if val <= 0:
+    target = parts[0]
+    if len(parts) == 1:
+        return target, None, None
+    dur_tok = parts[1].strip().lower()
+    if dur_tok in _PERMANENT_TOKENS:
+        return target, None, "навсегда"
+    parsed = parse_duration_token(parts[1])
+    if parsed is None:
         return None
-    if unit in {"d", "д"}:
-        if val > _MAX_MUTE_DAYS:
-            return None
-        return val * 86400, f"{val} дн."
-    if unit in {"h", "ч"}:
-        if val > _MAX_MUTE_DAYS * 24:
-            return None
-        return val * 3600, f"{val} ч."
-    if unit in {"m", "м"}:
-        if val > _MAX_MUTE_DAYS * 24 * 60:
-            return None
-        return val * 60, f"{val} мин."
-    return None
+    return target, parsed[0], parsed[1]
 
 
 def _conn_hash(conn_id: str) -> str:
@@ -374,6 +411,25 @@ def _progress_bar(percent: float, width: int = 10) -> str:
     return "█" * filled + "░" * (width - filled)
 
 
+def _format_expiry_short(expires_at: int | None) -> str:
+    if expires_at is None:
+        return "♾ навсегда"
+    return f"⏳ до {datetime.fromtimestamp(expires_at).strftime('%d.%m %H:%M')}"
+
+
+def _format_expiry_full(expires_at: int | None) -> str:
+    if expires_at is None:
+        return "♾ Навсегда"
+    rem = max(0, expires_at - int(time.time()))
+    if rem >= 86400:
+        rem_lbl = f"ост. {rem // 86400} дн."
+    elif rem >= 3600:
+        rem_lbl = f"ост. {rem // 3600} ч."
+    else:
+        rem_lbl = f"ост. {max(1, rem // 60)} мин."
+    return f"⏳ до {_format_dt(expires_at)} ({rem_lbl})"
+
+
 async def _admin_panel(
     db: Database, config: Config
 ) -> tuple[str, InlineKeyboardMarkup]:
@@ -392,9 +448,10 @@ async def _admin_panel(
         "</blockquote>\n",
         "<b>Управление списком:</b>\n"
         "<blockquote>"
-        "<code>/allow 123456789</code> или <code>/allow @username</code> — выдать доступ\n"
-        "<code>/deny 123456789</code> или <code>/deny @username</code> — забрать доступ\n"
-        "<i>Также можно переслать сообщение пользователя и ответить на него <code>/allow</code></i>"
+        "<code>/allow @username [срок]</code> или <code>/allow 123456 [срок]</code> — выдать доступ\n"
+        "<i>Без срока — навсегда. Примеры срока: <code>7</code> (7 дн.), <code>12h</code>, <code>30m</code>, <code>2w</code>, <code>perm</code></i>\n"
+        "<code>/deny 123456</code> или <code>/deny @username</code> — забрать доступ\n"
+        "<i>Также можно переслать сообщение и ответить <code>/allow [срок]</code></i>"
         "</blockquote>",
     ]
 
@@ -404,26 +461,108 @@ async def _admin_panel(
         for u in users[:15]:
             badge = f"⭐️ {u.stars_paid}" if u.source == "stars" else "👤 ручной"
             uname_part = f" (@{html.escape(u.username)})" if u.username else ""
-            lines.append(f"• <code>{u.user_id}</code>{uname_part} — {badge}")
-            btn_label = f"❌ Убрать {f'@{u.username}' if u.username else u.user_id}"
-            buttons.append(
-                [InlineKeyboardButton(text=btn_label[:60], callback_data=f"revoke:id:{u.user_id}")]
-            )
-        for p in pending_names[:10]:
-            lines.append(f"• @{html.escape(p.username)} — ⏳ ожидает первого входа")
+            exp_short = _format_expiry_short(u.expires_at)
+            lines.append(f"• <code>{u.user_id}</code>{uname_part} — {badge} · {exp_short}")
+            who = f"@{u.username}" if u.username else str(u.user_id)
+            tag = "♾" if u.expires_at is None else "⏳"
             buttons.append(
                 [
                     InlineKeyboardButton(
-                        text=f"❌ Убрать @{p.username}"[:60],
+                        text=f"✏️ {who} · {tag}"[:48],
+                        callback_data=f"adm:edit:id:{u.user_id}",
+                    ),
+                    InlineKeyboardButton(
+                        text="❌",
+                        callback_data=f"revoke:id:{u.user_id}",
+                    ),
+                ]
+            )
+        for p in pending_names[:10]:
+            exp_short = _format_expiry_short(p.expires_at)
+            lines.append(f"• @{html.escape(p.username)} — 🕐 ожидает входа · {exp_short}")
+            tag = "♾" if p.expires_at is None else "⏳"
+            buttons.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"✏️ @{p.username} · {tag}"[:48],
+                        callback_data=f"adm:edit:name:{p.username}",
+                    ),
+                    InlineKeyboardButton(
+                        text="❌",
                         callback_data=f"revoke:name:{p.username}",
-                    )
+                    ),
                 ]
             )
     else:
         lines.append("\n<i>Список дополнительных пользователей пока пуст.</i>")
 
-    buttons.append([InlineKeyboardButton(text="🔄 Обновить", callback_data="menu:admin")])
+    buttons.append([InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:back")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+async def _admin_edit_user_panel(
+    db: Database, kind: str, target: str
+) -> tuple[str, InlineKeyboardMarkup] | None:
+    entry = await db.get_allowed_entry(kind, target)
+    if entry is None:
+        return None
+
+    if isinstance(entry, AllowedUser):
+        title = (
+            f"@{html.escape(entry.username)} (<code>{entry.user_id}</code>)"
+            if entry.username
+            else f"<code>{entry.user_id}</code>"
+        )
+        source_lbl = f"⭐️ Stars ({entry.stars_paid} ⭐️)" if entry.source == "stars" else "👤 Ручной"
+        cmd_ref = f"@{entry.username}" if entry.username else str(entry.user_id)
+        cb_ref = f"id:{entry.user_id}"
+    else:
+        title = f"@{html.escape(entry.username)}"
+        source_lbl = "🕐 Ожидает первого входа"
+        cmd_ref = f"@{entry.username}"
+        cb_ref = f"name:{entry.username}"
+
+    exp_text = _format_expiry_full(entry.expires_at)
+    text = (
+        f"⚙️ <b>Доступ пользователя</b>\n\n"
+        f"<blockquote>"
+        f"👤 Пользователь: {title}\n"
+        f"📌 Источник: {source_lbl}\n"
+        f"📅 Срок доступа: <b>{exp_text}</b>"
+        f"</blockquote>\n\n"
+        f"<i>Для любого точного срока:</i> <code>/allow {html.escape(cmd_ref)} 3d</code>"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="➕ +1 дн.", callback_data=f"adm:set:{cb_ref}:add1d"),
+                InlineKeyboardButton(text="➕ +7 дн.", callback_data=f"adm:set:{cb_ref}:add7d"),
+                InlineKeyboardButton(text="➕ +30 дн.", callback_data=f"adm:set:{cb_ref}:add30d"),
+            ],
+            [
+                InlineKeyboardButton(text="1 ч.", callback_data=f"adm:set:{cb_ref}:1h"),
+                InlineKeyboardButton(text="1 дн.", callback_data=f"adm:set:{cb_ref}:1d"),
+                InlineKeyboardButton(text="7 дн.", callback_data=f"adm:set:{cb_ref}:7d"),
+                InlineKeyboardButton(text="30 дн.", callback_data=f"adm:set:{cb_ref}:30d"),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="♾ Навсегда",
+                    style="success",
+                    callback_data=f"adm:set:{cb_ref}:perm",
+                ),
+                InlineKeyboardButton(
+                    text="🗑 Забрать доступ",
+                    style="danger",
+                    callback_data=f"revoke:{cb_ref}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(text="⬅️ Назад в админку", callback_data="adm:back"),
+            ],
+        ]
+    )
+    return text, kb
 
 
 async def _send_web_link(bot: Bot, chat_id: int, user_id: int, config: Config) -> None:
@@ -799,46 +938,97 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
             return
 
         args = (message.text or "").split(maxsplit=1)
-        if len(args) < 2 and message.reply_to_message:
+        raw_rest = args[1].strip() if len(args) >= 2 else ""
+
+        if message.reply_to_message and isinstance(
+            message.reply_to_message.forward_origin, MessageOriginUser
+        ):
             origin = message.reply_to_message.forward_origin
-            if isinstance(origin, MessageOriginUser):
+            reply_dur: tuple[int, str] | None = None
+            use_reply = False
+            if not raw_rest:
+                use_reply = True
+            elif raw_rest.lower() in _PERMANENT_TOKENS:
+                use_reply = True
+            else:
+                reply_dur = parse_duration_token(raw_rest)
+                if reply_dur is not None and (
+                    not raw_rest.isdigit() or int(raw_rest) <= _MAX_DURATION_DAYS
+                ):
+                    use_reply = True
+
+            if use_reply:
                 target_u = origin.sender_user
+                exp_at = (int(time.time()) + reply_dur[0]) if reply_dur else None
                 await db.grant_user_access(
                     user_id=target_u.id,
                     username=target_u.username,
                     source="manual",
                     added_by=uid,
+                    expires_at=exp_at,
+                    set_expiry=True,
                 )
                 name, uname = _format_user(target_u)
+                dur_note = (
+                    f" на <b>{reply_dur[1]}</b> (до {_format_dt(exp_at)})"
+                    if reply_dur and exp_at is not None
+                    else " (<b>навсегда</b>)"
+                )
                 await message.answer(
-                    f"✅ Доступ выдан: {_sender_display(name, uname)} (<code>{target_u.id}</code>)",
+                    f"✅ Доступ выдан{dur_note}: {_sender_display(name, uname)} (<code>{target_u.id}</code>)",
                     parse_mode=ParseMode.HTML,
                 )
                 return
 
-        if len(args) < 2:
+        if not raw_rest:
             await message.answer(
-                "ℹ️ Использование: <code>/allow 123456789</code> или <code>/allow @username</code>",
+                "ℹ️ Использование: <code>/allow @username [срок]</code> или <code>/allow 123456 [срок]</code>\n"
+                "Без срока — навсегда. Примеры: <code>7</code> (7 дн.), <code>12h</code>, <code>30m</code>, <code>2w</code>.",
                 parse_mode=ParseMode.HTML,
             )
             return
 
-        target = args[1].strip().split()[0]
+        parsed = parse_allow_args(raw_rest)
+        if parsed is None:
+            await message.answer(
+                "⚠️ Неверный формат. Пример: <code>/allow @username 7</code> или <code>/allow @username 12h</code>.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        target, dur_sec, dur_label = parsed
+        exp_at = (int(time.time()) + dur_sec) if dur_sec is not None else None
+        dur_note = (
+            f" на <b>{dur_label}</b> (до {_format_dt(exp_at)})"
+            if dur_label and exp_at is not None
+            else " (<b>навсегда</b>)"
+        )
         target_id = _parse_int(target)
         if target_id is not None:
-            await db.grant_user_access(user_id=target_id, source="manual", added_by=uid)
+            await db.grant_user_access(
+                user_id=target_id,
+                source="manual",
+                added_by=uid,
+                expires_at=exp_at,
+                set_expiry=True,
+            )
             await message.answer(
-                f"✅ Доступ выдан пользователю <code>{target_id}</code>.",
+                f"✅ Доступ выдан пользователю <code>{target_id}</code>{dur_note}.",
                 parse_mode=ParseMode.HTML,
             )
         else:
             try:
-                norm = await db.grant_username_access(target, added_by=uid)
+                norm = await db.grant_username_access(
+                    target,
+                    added_by=uid,
+                    expires_at=exp_at,
+                    set_expiry=True,
+                )
             except ValueError:
                 await message.answer("⚠️ Некорректный username.")
                 return
             await message.answer(
-                f"✅ Доступ выдан для <b>@{html.escape(norm)}</b>.",
+                f"✅ Доступ выдан для <b>@{html.escape(norm)}</b>{dur_note}.",
                 parse_mode=ParseMode.HTML,
             )
 
@@ -889,6 +1079,72 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
             text, markup = await _admin_panel(db, config)
             await callback.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
         await callback.answer("Удалено")
+
+    @router.callback_query(F.data.startswith("adm:"))
+    async def cb_admin_edit(callback: CallbackQuery) -> None:
+        if callback.from_user is None or callback.data is None:
+            return
+        if callback.from_user.id not in config.admin_ids:
+            await callback.answer("Только для администратора", show_alert=True)
+            return
+
+        parts = callback.data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+
+        if action == "back":
+            if callback.message and isinstance(callback.message, Message):
+                text, markup = await _admin_panel(db, config)
+                try:
+                    await callback.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+                except TelegramBadRequest:
+                    pass
+            await callback.answer("Обновлено")
+            return
+
+        if action == "edit" and len(parts) == 4:
+            kind, value = parts[2], parts[3]
+            card = await _admin_edit_user_panel(db, kind, value)
+            if card is None:
+                if callback.message and isinstance(callback.message, Message):
+                    text, markup = await _admin_panel(db, config)
+                    await callback.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+                await callback.answer("Запись не найдена или срок истёк", show_alert=True)
+                return
+            if callback.message and isinstance(callback.message, Message):
+                await callback.message.edit_text(card[0], parse_mode=ParseMode.HTML, reply_markup=card[1])
+            await callback.answer()
+            return
+
+        if action == "set" and len(parts) == 5:
+            kind, value, preset = parts[2], parts[3], parts[4]
+            spec = _ADMIN_PRESETS.get(preset)
+            if spec is None:
+                await callback.answer("Неизвестный параметр", show_alert=True)
+                return
+            sec, is_extend, label = spec
+            if is_extend:
+                ok = await db.update_access_expiry(kind, value, extend_seconds=sec)
+            else:
+                new_exp = (int(time.time()) + sec) if sec is not None else None
+                ok = await db.update_access_expiry(kind, value, expires_at=new_exp)
+
+            if not ok:
+                if callback.message and isinstance(callback.message, Message):
+                    text, markup = await _admin_panel(db, config)
+                    await callback.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+                await callback.answer("Запись не найдена", show_alert=True)
+                return
+
+            card = await _admin_edit_user_panel(db, kind, value)
+            if card and callback.message and isinstance(callback.message, Message):
+                try:
+                    await callback.message.edit_text(card[0], parse_mode=ParseMode.HTML, reply_markup=card[1])
+                except TelegramBadRequest:
+                    pass
+            await callback.answer(f"Установлено: {label}")
+            return
+
+        await callback.answer()
 
     @router.callback_query(F.data.startswith("menu:"))
     async def cb_menu(callback: CallbackQuery, bot: Bot) -> None:

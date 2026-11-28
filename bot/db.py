@@ -56,6 +56,7 @@ class AllowedUser:
     charge_id: str | None
     added_by: int | None
     granted_at: int
+    expires_at: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +66,7 @@ class AllowedUsername:
     username: str
     added_by: int | None
     granted_at: int
+    expires_at: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,13 +164,15 @@ class Database:
                 stars_paid INTEGER NOT NULL DEFAULT 0,
                 charge_id TEXT,
                 added_by INTEGER,
-                granted_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+                granted_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
+                expires_at INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS allowed_usernames (
                 username TEXT PRIMARY KEY,
                 added_by INTEGER,
-                granted_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+                granted_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
+                expires_at INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS messages (
@@ -246,6 +250,16 @@ class Database:
                 "ALTER TABLE business_connections ADD COLUMN can_delete_all_messages INTEGER NOT NULL DEFAULT 0"
             )
 
+        async with self.conn.execute("PRAGMA table_info(allowed_users)") as cur:
+            au_cols = {row["name"] for row in await cur.fetchall()}
+        if "expires_at" not in au_cols:
+            await self.conn.execute("ALTER TABLE allowed_users ADD COLUMN expires_at INTEGER")
+
+        async with self.conn.execute("PRAGMA table_info(allowed_usernames)") as cur:
+            anu_cols = {row["name"] for row in await cur.fetchall()}
+        if "expires_at" not in anu_cols:
+            await self.conn.execute("ALTER TABLE allowed_usernames ADD COLUMN expires_at INTEGER")
+
         async with self.conn.execute("PRAGMA table_info(messages)") as cur:
             cols = {row["name"] for row in await cur.fetchall()}
         if "media_bytes" not in cols:
@@ -302,19 +316,24 @@ class Database:
         username: str | None,
         admin_ids: frozenset[int],
     ) -> bool:
-        """Check whether user_id is admin, paid via Stars, or on manual allowlist."""
+        """Check whether user_id is admin, paid via Stars, or on active allowlist."""
         if user_id <= 0:
             return False
         if user_id in admin_ids:
             return True
 
+        now = int(time.time())
         norm_uname = normalize_username(username)
         async with self.conn.execute(
-            "SELECT user_id, username FROM allowed_users WHERE user_id = ?",
+            "SELECT user_id, username, expires_at FROM allowed_users WHERE user_id = ?",
             (user_id,),
         ) as cur:
             row = await cur.fetchone()
         if row is not None:
+            expires_at = row["expires_at"]
+            if expires_at is not None and int(expires_at) <= now:
+                await self.revoke_user_id(user_id)
+                return False
             if norm_uname and row["username"] != norm_uname:
                 await self.conn.execute(
                     "UPDATE allowed_users SET username = ? WHERE user_id = ?",
@@ -325,16 +344,26 @@ class Database:
 
         if norm_uname:
             async with self.conn.execute(
-                "SELECT added_by FROM allowed_usernames WHERE username = ?",
+                "SELECT added_by, expires_at FROM allowed_usernames WHERE username = ?",
                 (norm_uname,),
             ) as cur:
                 pending = await cur.fetchone()
             if pending is not None:
+                p_exp = pending["expires_at"]
+                if p_exp is not None and int(p_exp) <= now:
+                    await self.conn.execute(
+                        "DELETE FROM allowed_usernames WHERE username = ?",
+                        (norm_uname,),
+                    )
+                    await self.conn.commit()
+                    return False
                 await self.grant_user_access(
                     user_id=user_id,
                     username=norm_uname,
                     source="manual",
                     added_by=pending["added_by"],
+                    expires_at=int(p_exp) if p_exp is not None else None,
+                    set_expiry=True,
                 )
                 await self.conn.execute(
                     "DELETE FROM allowed_usernames WHERE username = ?",
@@ -376,6 +405,8 @@ class Database:
         stars_paid: int = 0,
         charge_id: str | None = None,
         added_by: int | None = None,
+        expires_at: int | None = None,
+        set_expiry: bool = False,
     ) -> bool:
         """Grant access to a numeric Telegram user_id; idempotent per charge_id."""
         if charge_id:
@@ -391,25 +422,34 @@ class Database:
             )
 
         norm_uname = normalize_username(username)
+        exp_val = None if source == "stars" else expires_at
+        should_set_exp = 1 if (set_expiry or source == "stars") else 0
         await self.conn.execute(
             """
             INSERT INTO allowed_users
-                (user_id, username, source, stars_paid, charge_id, added_by, granted_at)
-            VALUES (?, ?, ?, ?, ?, ?, strftime('%s', 'now'))
+                (user_id, username, source, stars_paid, charge_id, added_by, granted_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, strftime('%s', 'now'), ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 username = COALESCE(excluded.username, allowed_users.username),
                 source = CASE WHEN allowed_users.source = 'stars' THEN 'stars' ELSE excluded.source END,
                 stars_paid = allowed_users.stars_paid + excluded.stars_paid,
                 charge_id = COALESCE(excluded.charge_id, allowed_users.charge_id),
-                added_by = COALESCE(excluded.added_by, allowed_users.added_by)
+                added_by = COALESCE(excluded.added_by, allowed_users.added_by),
+                expires_at = CASE WHEN ? = 1 THEN excluded.expires_at ELSE allowed_users.expires_at END
             """,
-            (user_id, norm_uname, source, stars_paid, charge_id, added_by),
+            (user_id, norm_uname, source, stars_paid, charge_id, added_by, exp_val, should_set_exp),
         )
         await self.conn.commit()
         return True
 
-    async def grant_username_access(self, username: str, added_by: int | None = None) -> str:
-        """Grant access by @username (resolving immediately if user already exists)."""
+    async def grant_username_access(
+        self,
+        username: str,
+        added_by: int | None = None,
+        expires_at: int | None = None,
+        set_expiry: bool = True,
+    ) -> str:
+        """Grant access by @username (updating expiry directly if user_id already exists)."""
         norm = normalize_username(username)
         if not norm:
             raise ValueError("Empty username")
@@ -420,20 +460,114 @@ class Database:
         ) as cur:
             row = await cur.fetchone()
         if row is not None:
+            if set_expiry:
+                await self.conn.execute(
+                    "UPDATE allowed_users SET expires_at = ? WHERE user_id = ?",
+                    (expires_at, row["user_id"]),
+                )
+                await self.conn.commit()
             return norm
 
         await self.conn.execute(
             """
-            INSERT INTO allowed_usernames (username, added_by, granted_at)
-            VALUES (?, ?, strftime('%s', 'now'))
+            INSERT INTO allowed_usernames (username, added_by, granted_at, expires_at)
+            VALUES (?, ?, strftime('%s', 'now'), ?)
             ON CONFLICT(username) DO UPDATE SET
                 added_by = excluded.added_by,
-                granted_at = strftime('%s', 'now')
+                granted_at = strftime('%s', 'now'),
+                expires_at = CASE WHEN ? = 1 THEN excluded.expires_at ELSE allowed_usernames.expires_at END
             """,
-            (norm, added_by),
+            (norm, added_by, expires_at, int(set_expiry)),
         )
         await self.conn.commit()
         return norm
+
+    async def get_allowed_entry(
+        self, kind: str, target: int | str
+    ) -> AllowedUser | AllowedUsername | None:
+        """Fetch one allowed user by 'id' or pending username by 'name'."""
+        if kind == "id":
+            uid = int(target)
+            async with self.conn.execute(
+                "SELECT * FROM allowed_users WHERE user_id = ?",
+                (uid,),
+            ) as cur:
+                r = await cur.fetchone()
+            if r is None:
+                return None
+            return AllowedUser(
+                user_id=r["user_id"],
+                username=r["username"],
+                source=r["source"],
+                stars_paid=r["stars_paid"],
+                charge_id=r["charge_id"],
+                added_by=r["added_by"],
+                granted_at=r["granted_at"],
+                expires_at=int(r["expires_at"]) if r["expires_at"] is not None else None,
+            )
+        if kind == "name":
+            norm = normalize_username(str(target))
+            if not norm:
+                return None
+            async with self.conn.execute(
+                "SELECT * FROM allowed_usernames WHERE username = ?",
+                (norm,),
+            ) as cur:
+                r = await cur.fetchone()
+            if r is None:
+                return None
+            return AllowedUsername(
+                username=r["username"],
+                added_by=r["added_by"],
+                granted_at=r["granted_at"],
+                expires_at=int(r["expires_at"]) if r["expires_at"] is not None else None,
+            )
+        return None
+
+    async def update_access_expiry(
+        self,
+        kind: str,
+        target: int | str,
+        expires_at: int | None = None,
+        extend_seconds: int | None = None,
+    ) -> bool:
+        """Set or extend access expiration for an allowed_users or allowed_usernames entry."""
+        now = int(time.time())
+        if kind == "id":
+            uid = int(target)
+            entry = await self.get_allowed_entry("id", uid)
+            if not isinstance(entry, AllowedUser):
+                return False
+            if extend_seconds is not None:
+                base = max(now, entry.expires_at) if entry.expires_at is not None else now
+                new_exp: int | None = base + extend_seconds
+            else:
+                new_exp = expires_at
+            await self.conn.execute(
+                "UPDATE allowed_users SET expires_at = ? WHERE user_id = ?",
+                (new_exp, uid),
+            )
+            await self.conn.commit()
+            return True
+        if kind == "name":
+            norm = normalize_username(str(target))
+            if not norm:
+                return False
+            entry = await self.get_allowed_entry("name", norm)
+            if not isinstance(entry, AllowedUsername):
+                return False
+            if extend_seconds is not None:
+                base = max(now, entry.expires_at) if entry.expires_at is not None else now
+                new_exp = base + extend_seconds
+            else:
+                new_exp = expires_at
+            await self.conn.execute(
+                "UPDATE allowed_usernames SET expires_at = ? WHERE username = ?",
+                (new_exp, norm),
+            )
+            await self.conn.commit()
+            return True
+        return False
 
     async def revoke_user_id(self, user_id: int) -> bool:
         cur = await self.conn.execute("DELETE FROM allowed_users WHERE user_id = ?", (user_id,))
@@ -460,6 +594,20 @@ class Database:
         return (cur1.rowcount + cur2.rowcount) > 0
 
     async def list_allowed(self) -> tuple[list[AllowedUser], list[AllowedUsername]]:
+        now = int(time.time())
+        async with self.conn.execute(
+            "SELECT user_id FROM allowed_users WHERE expires_at IS NOT NULL AND expires_at <= ?",
+            (now,),
+        ) as ecur:
+            expired_uids = [int(r["user_id"]) for r in await ecur.fetchall()]
+        for uid in expired_uids:
+            await self.revoke_user_id(uid)
+        await self.conn.execute(
+            "DELETE FROM allowed_usernames WHERE expires_at IS NOT NULL AND expires_at <= ?",
+            (now,),
+        )
+        await self.conn.commit()
+
         async with self.conn.execute(
             "SELECT * FROM allowed_users ORDER BY granted_at DESC"
         ) as cur:
@@ -478,6 +626,7 @@ class Database:
                 charge_id=r["charge_id"],
                 added_by=r["added_by"],
                 granted_at=r["granted_at"],
+                expires_at=int(r["expires_at"]) if r["expires_at"] is not None else None,
             )
             for r in users_rows
         ]
@@ -486,6 +635,7 @@ class Database:
                 username=r["username"],
                 added_by=r["added_by"],
                 granted_at=r["granted_at"],
+                expires_at=int(r["expires_at"]) if r["expires_at"] is not None else None,
             )
             for r in uname_rows
         ]
