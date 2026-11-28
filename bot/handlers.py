@@ -42,9 +42,10 @@ logger = logging.getLogger(__name__)
 
 MAX_SPAM_COUNT = 20
 _MAX_MUTE_DAYS = 3650
-_ANTIMUTE_NOTICE_COOLDOWN_SEC = 60.0
+_ANTIMUTE_NOTICE_COOLDOWN_SEC = 15.0
 _antimute_notice_ts: dict[tuple[str, int], float] = {}
 _MUTE_DUR_RE = re.compile(r"^(\d+)\s*([dhmдчм])?$", re.IGNORECASE)
+_AMUTE_PM_RE = re.compile(r"^\.(?:amute)(?:\s+(?:on|off|вкл|выкл))?$", re.IGNORECASE)
 
 MEDIA_LABELS: dict[str, str] = {
     "text": "💬 Текст",
@@ -334,6 +335,7 @@ def _commands_text(brand: str) -> str:
         "/status — Состояние подключения Telegram Business\n"
         "/stats — Сводка по перехваченным событиям\n"
         "/settings — Переключатели логов и автосейва\n"
+        "/amute — Вкл/выкл режим Анти Мут\n"
         "/command — Справка по командам"
         "</blockquote>\n\n"
         "<b>Скрытые команды в ваших диалогах:</b>\n"
@@ -811,6 +813,36 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
         uid = message.from_user.id if message.from_user else 0
         await _send_web_link(bot, message.chat.id, uid, config)
 
+    async def _apply_amute_for_user(uid: int, raw_text: str) -> bool:
+        parts = (raw_text or "").strip().split(maxsplit=1)
+        arg = parts[1].strip().lower() if len(parts) > 1 else ""
+        if arg in {"on", "вкл", "1", "true"}:
+            return (await db.set_antimute(uid, True)).antimute_enabled
+        if arg in {"off", "выкл", "0", "false"}:
+            return (await db.set_antimute(uid, False)).antimute_enabled
+        return (await db.toggle_setting(uid, "antimute_enabled")).antimute_enabled
+
+    def _amute_status_html(enabled: bool) -> str:
+        if enabled:
+            return (
+                "🔴 <b>Режим Анти Мут включён.</b>\n"
+                "<blockquote>Внутри DiaTh обычная команда <code>.mute</code> от других пользователей не будет удалять ваши сообщения "
+                "(работает даже если Telegram Business на этом аккаунте не подключён). "
+                "Против усиленного <code>.mutea</code> или сторонних ботов Анти Мут не действует.</blockquote>"
+            )
+        return "⚪️ <b>Режим Анти Мут выключен.</b>"
+
+    @router.message(Command("amute"), F.chat.type == "private")
+    @router.message(F.chat.type == "private", F.text.regexp(_AMUTE_PM_RE))
+    async def cmd_amute(message: Message, bot: Bot) -> None:
+        if not await _require_access(message, bot):
+            return
+        uid = message.from_user.id if message.from_user else 0
+        if uid <= 0:
+            return
+        enabled = await _apply_amute_for_user(uid, message.text or "")
+        await message.answer(_amute_status_html(enabled), parse_mode=ParseMode.HTML)
+
     @router.message(Command("admin", "users", "allowlist"), F.chat.type == "private")
     async def cmd_admin(message: Message) -> None:
         uid = message.from_user.id if message.from_user else 0
@@ -1022,7 +1054,11 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
             await callback.answer("Подключение не найдено", show_alert=True)
             return
 
-        removed = await db.clear_mute(target_conn.connection_id, chat_id)
+        removed = await db.clear_mute(
+            target_conn.connection_id,
+            chat_id,
+            owner_user_id=owner_uid,
+        )
         done_text = "🔊 <b>Собеседник размучен.</b>" if removed else "ℹ️ <b>Мут уже был снят.</b>"
         if callback.message and isinstance(callback.message, Message):
             msg_conn_id = getattr(callback.message, "business_connection_id", None)
@@ -1111,7 +1147,11 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
                 return
 
         if not is_outgoing:
-            mute = await db.get_active_mute(conn_id, message.chat.id)
+            mute = await db.get_active_mute(
+                conn_id,
+                message.chat.id,
+                owner_user_id=conn.user_id,
+            )
             if mute is not None:
                 peer_uid = message.from_user.id if message.from_user else message.chat.id
                 blocked_by_antimute = False
@@ -1125,16 +1165,23 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
                         _antimute_notice_ts[notice_key] = now_mono
                         peer_conns = await db.get_user_connections(peer_uid)
                         peer_conn = next((c for c in peer_conns if c.is_enabled and c.can_reply), None)
-                        if peer_conn is not None:
-                            try:
+                        try:
+                            if peer_conn is not None:
                                 await bot.send_message(
                                     chat_id=conn.user_id,
                                     text="🔴 Режим Анти Мут работает",
                                     business_connection_id=peer_conn.connection_id,
                                     parse_mode=None,
                                 )
-                            except Exception as exc:
-                                logger.debug("Could not send antimute notice: %s", exc)
+                            elif conn.can_reply:
+                                await bot.send_message(
+                                    chat_id=message.chat.id,
+                                    text="🔴 Режим Анти Мут работает",
+                                    business_connection_id=conn_id,
+                                    parse_mode=None,
+                                )
+                        except Exception as exc:
+                            logger.debug("Could not send antimute notice: %s", exc)
                 else:
                     try:
                         await bot.delete_business_messages(conn_id, [message.message_id])
@@ -1255,7 +1302,11 @@ def create_router(config: Config, db: Database, bot_username_ref: dict[str, str]
         settings = await db.get_settings(conn.user_id)
         is_outgoing = bool(message.from_user and message.from_user.id == conn.user_id)
         if not is_outgoing:
-            mute = await db.get_active_mute(conn_id, message.chat.id)
+            mute = await db.get_active_mute(
+                conn_id,
+                message.chat.id,
+                owner_user_id=conn.user_id,
+            )
             if mute is not None and mute.strong:
                 try:
                     await bot.delete_business_messages(conn_id, [message.message_id])
@@ -1547,7 +1598,12 @@ async def _handle_owner_dot_command(
             await bot.delete_business_messages(conn_id, [message.message_id])
         except Exception:
             pass
-        removed = await db.clear_mute(conn_id, message.chat.id)
+        conn = await db.get_connection(conn_id)
+        removed = await db.clear_mute(
+            conn_id,
+            message.chat.id,
+            owner_user_id=conn.user_id if conn else None,
+        )
         _antimute_notice_ts.pop((conn_id, message.chat.id), None)
         if not removed:
             await bot.send_message(
@@ -1581,8 +1637,26 @@ async def _handle_owner_dot_command(
         conn = await db.get_connection(conn_id)
         if conn is None:
             return
-        settings = await db.toggle_setting(conn.user_id, "antimute_enabled")
+        parts = (message.text or message.caption or "").strip().split(maxsplit=1)
+        arg = parts[1].strip().lower() if len(parts) > 1 else ""
+        if arg in {"on", "вкл", "1", "true"}:
+            settings = await db.set_antimute(conn.user_id, True)
+        elif arg in {"off", "выкл", "0", "false"}:
+            settings = await db.set_antimute(conn.user_id, False)
+        else:
+            settings = await db.toggle_setting(conn.user_id, "antimute_enabled")
+
         if settings.antimute_enabled:
+            if can_reply:
+                try:
+                    await bot.send_message(
+                        chat_id=message.chat.id,
+                        text="🔴 Режим Анти Мут работает",
+                        business_connection_id=conn_id,
+                        parse_mode=None,
+                    )
+                except Exception as exc:
+                    logger.debug("Could not send .amute chat status: %s", exc)
             await bot.send_message(
                 owner_chat_id,
                 "🔴 <b>Режим Анти Мут включён.</b>\n"

@@ -644,6 +644,16 @@ class Database:
         await self.conn.commit()
         return await self.get_settings(user_id)
 
+    async def set_antimute(self, user_id: int, enabled: bool) -> UserSettings:
+        """Explicitly set Anti-Mute mode for user_id."""
+        await self.get_settings(user_id)
+        await self.conn.execute(
+            "UPDATE user_settings SET antimute_enabled = ? WHERE user_id = ?",
+            (int(enabled), user_id),
+        )
+        await self.conn.commit()
+        return await self.get_settings(user_id)
+
     async def set_mute(
         self,
         connection_id: str,
@@ -654,6 +664,10 @@ class Database:
     ) -> MuteRecord:
         """Create or update a per-chat mute rule under a business connection."""
         now = int(time.time())
+        await self.conn.execute(
+            "DELETE FROM business_mutes WHERE owner_user_id = ? AND chat_id = ? AND business_connection_id != ?",
+            (owner_user_id, chat_id, connection_id),
+        )
         await self.conn.execute(
             """
             INSERT INTO business_mutes
@@ -677,12 +691,23 @@ class Database:
             created_at=now,
         )
 
-    async def clear_mute(self, connection_id: str, chat_id: int) -> bool:
+    async def clear_mute(
+        self,
+        connection_id: str,
+        chat_id: int,
+        owner_user_id: int | None = None,
+    ) -> bool:
         """Remove a mute rule and return True if one existed."""
-        cur = await self.conn.execute(
-            "DELETE FROM business_mutes WHERE business_connection_id = ? AND chat_id = ?",
-            (connection_id, chat_id),
-        )
+        if owner_user_id is not None:
+            cur = await self.conn.execute(
+                "DELETE FROM business_mutes WHERE (business_connection_id = ? OR owner_user_id = ?) AND chat_id = ?",
+                (connection_id, owner_user_id, chat_id),
+            )
+        else:
+            cur = await self.conn.execute(
+                "DELETE FROM business_mutes WHERE business_connection_id = ? AND chat_id = ?",
+                (connection_id, chat_id),
+            )
         await self.conn.commit()
         return cur.rowcount > 0
 
@@ -691,6 +716,7 @@ class Database:
         connection_id: str,
         chat_id: int,
         now_ts: int | None = None,
+        owner_user_id: int | None = None,
     ) -> MuteRecord | None:
         """Return active mute rule for chat_id, purging expired entries automatically."""
         now = int(time.time()) if now_ts is None else now_ts
@@ -699,11 +725,17 @@ class Database:
             (connection_id, chat_id),
         ) as cur:
             row = await cur.fetchone()
+        if row is None and owner_user_id is not None:
+            async with self.conn.execute(
+                "SELECT * FROM business_mutes WHERE owner_user_id = ? AND chat_id = ? ORDER BY created_at DESC LIMIT 1",
+                (owner_user_id, chat_id),
+            ) as cur:
+                row = await cur.fetchone()
         if row is None:
             return None
         expires_at = row["expires_at"]
         if expires_at is not None and int(expires_at) <= now:
-            await self.clear_mute(connection_id, chat_id)
+            await self.clear_mute(row["business_connection_id"], chat_id, owner_user_id=owner_user_id)
             return None
         return MuteRecord(
             business_connection_id=row["business_connection_id"],

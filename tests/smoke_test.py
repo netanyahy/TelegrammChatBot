@@ -409,6 +409,19 @@ async def _run_checks() -> None:
                 fake_bot,
             )
             assert await db.get_active_mute("conn_mute_test", 777) is None
+
+            # 5) Peer without active Business connection (444) turns on Anti-Mute in PM & bypasses mute on reconnected conn
+            await db.set_antimute(444, True)
+            assert await db.is_antimute_enabled(444) is True
+            await db.set_mute("conn_mute_test", 444, 333, strong=False, expires_at=None)
+            await db.upsert_connection("conn_mute_reconn", 333, 333, True, True, can_delete_all_messages=True)
+            assert await db.get_active_mute("conn_mute_reconn", 444, owner_user_id=333) is not None
+            await bm_handler(_fake_msg("conn_mute_reconn", 444, 106, 444, "other", "пишу с обычного акка"), fake_bot)
+            assert ("conn_mute_reconn", [106]) not in fake_bot.deleted
+            assert any(
+                "Режим Анти Мут работает" in s["text"] and s.get("business_connection_id") == "conn_mute_reconn"
+                for s in fake_bot.sent
+            )
         finally:
             await db.close()
 
