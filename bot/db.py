@@ -1826,6 +1826,7 @@ class Database:
             result.append(
                 {
                     "connection_id": r["business_connection_id"],
+                    "owner_user_id": int(conn.user_id),
                     "chat_id": int(r["chat_id"]),
                     "message_id": mid,
                     "chat_title": r["chat_title"],

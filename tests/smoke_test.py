@@ -9,6 +9,7 @@ import json
 import tempfile
 import time
 import urllib.parse as urlparse
+from dataclasses import replace as dc_replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,7 +30,7 @@ from bot.handlers import (
     parse_spam_args,
 )
 from bot.media import MediaInfo, check_media_budget, sanitize_media_ext
-from bot.web import build_web_app, create_auth_token
+from bot.web import build_web_app, create_auth_token, resolve_web_url
 
 
 def _make_init_data(bot_token: str, user_dict: dict) -> str:
@@ -224,6 +225,19 @@ async def _run_checks() -> None:
                 assert "backdrop-filter" not in app_html
                 assert "#e9d5ff" not in app_html.lower()
                 assert "192,132,252" not in app_html.replace(" ", "")
+                assert "diath_archive_v1_" in app_html
+                assert "indexedDB" in app_html
+
+                cf_log = root / "cf_tunnel.log"
+                cf_log.write_text(
+                    "INF Requesting https://api.trycloudflare.com/tunnel\n"
+                    "INF |  https://boulevard-jelsoft-searches-ties.trycloudflare.com  |\n"
+                    + ("INF Registered tunnel connection location=dme05\n" * 13000),
+                    encoding="utf-8",
+                )
+                cf_log.chmod(0o600)
+                cf_cfg = dc_replace(cfg, web_base_url="http://127.0.0.1:8080", web_tunnel_log=cf_log)
+                assert resolve_web_url(cf_cfg) == "https://boulevard-jelsoft-searches-ties.trycloudflare.com"
 
                 r_chats = await client.get("/api/chats", headers={"X-DiaTh-Token": tok})
                 assert r_chats.status == 200

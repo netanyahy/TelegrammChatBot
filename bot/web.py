@@ -73,9 +73,20 @@ def resolve_web_url(config: Config) -> str:
             with config.web_tunnel_log.open("rb") as fh:
                 fh.seek(0, 2)
                 size = fh.tell()
-                fh.seek(max(0, size - 32768), 0)
+                tail_offset = max(0, size - 524288)
+                fh.seek(tail_offset, 0)
                 content = fh.read().decode("utf-8", errors="ignore")
-            matches = TRYCLOUDFLARE_RE.findall(content)
+                matches = [
+                    m for m in TRYCLOUDFLARE_RE.findall(content) if m != "https://api.trycloudflare.com"
+                ]
+                if not matches and tail_offset > 0:
+                    fh.seek(0, 0)
+                    head_content = fh.read(32768).decode("utf-8", errors="ignore")
+                    matches = [
+                        m
+                        for m in TRYCLOUDFLARE_RE.findall(head_content)
+                        if m != "https://api.trycloudflare.com"
+                    ]
             if matches:
                 return matches[-1]
         except Exception as exc:
@@ -1268,8 +1279,10 @@ _APP_CSS = r"""
 
 
 _APP_JS = r"""
+const VIEWER_ID = Number(BOOT.viewerId || 0);
 const IS_ADMIN = Boolean(BOOT.isAdmin);
 const SESSION_TOKEN = String(BOOT.sessionToken || "");
+const LOCAL_DB_NAME = `diath_archive_v1_${VIEWER_ID}`;
 const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
 
 if (tg) {
@@ -1317,6 +1330,298 @@ let lastChatsHash = "";
 let lastMsgsHash = "";
 let lastEventsHash = "";
 let lastMediaHash = "";
+let _bgSyncRunning = false;
+
+/* --- On-Device IndexedDB Local Archive --- */
+const LocalDB = (() => {
+  let dbPromise = null;
+
+  function open() {
+    if (!window.indexedDB) return Promise.resolve(null);
+    if (dbPromise) return dbPromise;
+    dbPromise = new Promise((resolve) => {
+      try {
+        const req = window.indexedDB.open(LOCAL_DB_NAME, 1);
+        req.onupgradeneeded = (ev) => {
+          const db = ev.target.result;
+          if (!db.objectStoreNames.contains("chats")) {
+            db.createObjectStore("chats", { keyPath: "key" });
+          }
+          if (!db.objectStoreNames.contains("messages")) {
+            const ms = db.createObjectStore("messages", { keyPath: "key" });
+            ms.createIndex("by_chat", "chat_key", { unique: false });
+          }
+          if (!db.objectStoreNames.contains("events")) {
+            db.createObjectStore("events", { keyPath: "key" });
+          }
+          if (!db.objectStoreNames.contains("media")) {
+            db.createObjectStore("media", { keyPath: "key" });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch (_e) {
+        resolve(null);
+      }
+    });
+    return dbPromise;
+  }
+
+  async function getAll(storeName) {
+    const db = await open();
+    if (!db) return [];
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(storeName, "readonly");
+        const req = tx.objectStore(storeName).getAll();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => resolve([]);
+      } catch (_e) {
+        resolve([]);
+      }
+    });
+  }
+
+  async function getMessagesByChat(chatKey) {
+    const db = await open();
+    if (!db) return [];
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction("messages", "readonly");
+        const idx = tx.objectStore("messages").index("by_chat");
+        const req = idx.getAll(window.IDBKeyRange.only(chatKey));
+        req.onsuccess = () => {
+          const arr = req.result || [];
+          arr.sort((a, b) => (a.message_date - b.message_date) || (a.message_id - b.message_id));
+          resolve(arr);
+        };
+        req.onerror = () => resolve([]);
+      } catch (_e) {
+        resolve([]);
+      }
+    });
+  }
+
+  function mergeMsg(oldRec, newRec) {
+    if (!oldRec) return newRec;
+    const oldEdits = Array.isArray(oldRec.edits) ? oldRec.edits : [];
+    const newEdits = Array.isArray(newRec.edits) ? newRec.edits : [];
+    return {
+      ...oldRec,
+      ...newRec,
+      owner_user_id: Number(newRec.owner_user_id || oldRec.owner_user_id || VIEWER_ID),
+      deleted: Boolean(newRec.deleted || oldRec.deleted),
+      has_protected_content: Boolean(newRec.has_protected_content || oldRec.has_protected_content),
+      edit_count: Math.max(Number(newRec.edit_count || 0), Number(oldRec.edit_count || 0)),
+      edits: newEdits.length >= oldEdits.length ? newEdits : oldEdits,
+      text: newRec.text || oldRec.text || "",
+    };
+  }
+
+  async function putChats(chats) {
+    const db = await open();
+    if (!db || !chats.length) return;
+    const existing = await getAll("chats");
+    const exMap = new Map(existing.map(c => [c.key, c]));
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction("chats", "readwrite");
+        const st = tx.objectStore("chats");
+        for (const c of chats) {
+          const key = `${c.connection_id}|${c.chat_id}`;
+          const prev = exMap.get(key);
+          st.put({
+            ...(prev || {}),
+            ...c,
+            key,
+            synced_sig: prev ? prev.synced_sig : "",
+          });
+        }
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      } catch (_e) {
+        resolve(false);
+      }
+    });
+  }
+
+  async function markChatSynced(connId, chatId, sig) {
+    const db = await open();
+    if (!db) return;
+    const key = `${connId}|${chatId}`;
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction("chats", "readwrite");
+        const st = tx.objectStore("chats");
+        const g = st.get(key);
+        g.onsuccess = () => {
+          if (g.result) {
+            g.result.synced_sig = sig;
+            st.put(g.result);
+          }
+        };
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      } catch (_e) {
+        resolve(false);
+      }
+    });
+  }
+
+  async function putMessagesBundle(msgs, ownerFallback = VIEWER_ID) {
+    const db = await open();
+    if (!db || !msgs.length) return;
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(["messages", "events", "media"], "readwrite");
+        const ms = tx.objectStore("messages");
+        const es = tx.objectStore("events");
+        const mds = tx.objectStore("media");
+        for (const raw of msgs) {
+          const key = `${raw.connection_id}|${raw.chat_id}|${raw.message_id}`;
+          const chat_key = `${raw.connection_id}|${raw.chat_id}`;
+          const rec = {
+            ...raw,
+            key,
+            chat_key,
+            owner_user_id: Number(raw.owner_user_id || ownerFallback || VIEWER_ID),
+          };
+          const gReq = ms.get(key);
+          gReq.onsuccess = () => {
+            const merged = mergeMsg(gReq.result, rec);
+            ms.put(merged);
+            if (merged.deleted || Number(merged.edit_count || 0) > 0 || merged.has_protected_content) {
+              es.put(merged);
+            }
+            if (merged.has_media && merged.media_url) {
+              mds.put(merged);
+            }
+          };
+        }
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      } catch (_e) {
+        resolve(false);
+      }
+    });
+  }
+
+  async function putMediaItems(items) {
+    const db = await open();
+    if (!db || !items.length) return;
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction("media", "readwrite");
+        const st = tx.objectStore("media");
+        for (const item of items) {
+          const key = `${item.connection_id}|${item.chat_id}|${item.message_id}`;
+          st.put({ ...item, key });
+        }
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      } catch (_e) {
+        resolve(false);
+      }
+    });
+  }
+
+  async function counts() {
+    const db = await open();
+    if (!db) return { supported: false, chats: 0, messages: 0, events: 0, media: 0 };
+    const countStore = (name) => new Promise((res) => {
+      try {
+        const req = db.transaction(name, "readonly").objectStore(name).count();
+        req.onsuccess = () => res(Number(req.result || 0));
+        req.onerror = () => res(0);
+      } catch (_e) { res(0); }
+    });
+    const [chats, messages, events, media] = await Promise.all([
+      countStore("chats"), countStore("messages"), countStore("events"), countStore("media")
+    ]);
+    return { supported: true, chats, messages, events, media };
+  }
+
+  async function clearAll() {
+    const db = await open();
+    if (!db) return;
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(["chats", "messages", "events", "media"], "readwrite");
+        tx.objectStore("chats").clear();
+        tx.objectStore("messages").clear();
+        tx.objectStore("events").clear();
+        tx.objectStore("media").clear();
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      } catch (_e) {
+        resolve(false);
+      }
+    });
+  }
+
+  return { open, getAll, getMessagesByChat, putChats, markChatSynced, putMessagesBundle, putMediaItems, counts, clearAll };
+})();
+
+function matchesActiveScope(rec) {
+  const ownerId = Number(rec.owner_user_id || VIEWER_ID);
+  if (!IS_ADMIN) return ownerId === VIEWER_ID;
+  const scopeEl = document.getElementById("scopeSelect");
+  const ownerEl = document.getElementById("ownerSelect");
+  const sc = scopeEl ? scopeEl.value : "mine";
+  if (sc !== "all") return ownerId === VIEWER_ID;
+  if (ownerEl && ownerEl.value) return ownerId === Number(ownerEl.value);
+  return true;
+}
+
+function computeSummaryFromChats(chats) {
+  return {
+    chats_count: chats.length,
+    total_messages: chats.reduce((s, c) => s + Number(c.total_count || 0), 0),
+    deleted_count: chats.reduce((s, c) => s + Number(c.deleted_count || 0), 0),
+    edited_count: chats.reduce((s, c) => s + Number(c.edited_count || 0), 0),
+    ttl_count: chats.reduce((s, c) => s + Number(c.ttl_count || 0), 0),
+    media_count: chats.reduce((s, c) => s + Number(c.media_count || 0), 0),
+  };
+}
+
+function applyStatsToDom(sum) {
+  document.getElementById("statTotal").textContent = (sum.total_messages || 0).toLocaleString("ru-RU");
+  document.getElementById("statDel").textContent = (sum.deleted_count || 0).toLocaleString("ru-RU");
+  document.getElementById("statEd").textContent = (sum.edited_count || 0).toLocaleString("ru-RU");
+  document.getElementById("statTtl").textContent = (sum.ttl_count || 0).toLocaleString("ru-RU");
+  updateDelBadges(sum.deleted_count || 0);
+}
+
+async function refreshLocalStatusUi(customLabel = "") {
+  const st = await LocalDB.counts();
+  const badge = document.getElementById("localSyncBadge");
+  if (badge) {
+    if (!st.supported) badge.textContent = "Онлайн";
+    else if (customLabel) badge.textContent = customLabel;
+    else badge.textContent = `Локально: ${st.chats} ч. · ${st.messages} сообщ.`;
+  }
+  const card = document.getElementById("localDeviceBody");
+  if (card) {
+    card.innerHTML = st.supported ? `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;color:var(--text);font-weight:600;">
+        <span>База в памяти устройства</span>
+        <span class="tag tag-ttl">IndexedDB · Активно</span>
+      </div>
+      <div style="font-size:12.5px;line-height:1.5;color:var(--muted);">
+        Сохранено локально на этом устройстве: <b>${st.chats.toLocaleString("ru-RU")}</b> диалогов,
+        <b>${st.messages.toLocaleString("ru-RU")}</b> сообщений,
+        <b>${st.events.toLocaleString("ru-RU")}</b> перехватов (удалённые / правки / TTL) и
+        <b>${st.media.toLocaleString("ru-RU")}</b> записей медиа.
+        Архив открывается мгновенно с устройства и фоново догружает новые события.
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px;">
+        <button type="button" id="syncAllDeviceBtn" class="btn-flat" onclick="syncAllChatsToDevice()">Сохранить все чаты на устройство</button>
+        <button type="button" class="btn-flat" onclick="exportLocalDbJson()">Экспорт базы (.json)</button>
+        <button type="button" class="btn-flat btn-danger-soft" onclick="clearLocalDeviceDb()">Очистить кэш устройства</button>
+      </div>
+    ` : `<div style="font-size:12px;color:var(--muted);">IndexedDB недоступен в этом браузере.</div>`;
+  }
+}
 
 function isDesktop() { return window.innerWidth >= 860; }
 
@@ -1465,6 +1770,141 @@ function updateDelBadges(delCount) {
   if (mb) { mb.textContent = txt; mb.style.display = val > 0 ? "inline-block" : "none"; }
 }
 
+function filterCachedChats(chats, qLower) {
+  return chats
+    .filter(c => {
+      if (!matchesActiveScope(c)) return false;
+      if (qLower) {
+        const hit = (c.chat_title || "").toLowerCase().includes(qLower) ||
+                    (c.last_preview || "").toLowerCase().includes(qLower);
+        if (!hit) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => Number(b.last_date || 0) - Number(a.last_date || 0));
+}
+
+async function bootLocalFirst() {
+  const cached = await LocalDB.getAll("chats");
+  if (cached.length) {
+    const qLower = document.getElementById("searchInput").value.trim().toLowerCase();
+    allChats = filterCachedChats(cached, qLower);
+    summaryData = computeSummaryFromChats(allChats);
+    applyStatsToDom(summaryData);
+    renderChats();
+    renderSummary();
+  }
+  await refreshLocalStatusUi();
+  loadChats(true);
+}
+
+function chatSyncSig(c) {
+  return `${c.total_count || 0}:${c.deleted_count || 0}:${c.edited_count || 0}:${c.ttl_count || 0}:${c.last_date || 0}`;
+}
+
+async function autoSyncChangedChats(chats) {
+  if (_bgSyncRunning || !chats.length) return;
+  const cached = await LocalDB.getAll("chats");
+  const sigMap = new Map(cached.map(c => [c.key, c.synced_sig || ""]));
+  const todo = chats.filter(c => sigMap.get(`${c.connection_id}|${c.chat_id}`) !== chatSyncSig(c)).slice(0, 12);
+  if (!todo.length) return;
+
+  _bgSyncRunning = true;
+  try {
+    for (let i = 0; i < todo.length; i++) {
+      const c = todo[i];
+      await refreshLocalStatusUi(`Синхр. ${i + 1}/${todo.length}...`);
+      const url = `/api/chats/${encodeURIComponent(c.connection_id)}/${c.chat_id}/messages?filter=all`;
+      const res = await fetch(url, { headers: authHeaders() });
+      if (res.ok) {
+        const d = await res.json();
+        await LocalDB.putMessagesBundle(d.messages || [], c.owner_user_id || VIEWER_ID);
+        await LocalDB.markChatSynced(c.connection_id, c.chat_id, chatSyncSig(c));
+      }
+      await new Promise(r => setTimeout(r, 180));
+    }
+  } catch (_e) {
+  } finally {
+    _bgSyncRunning = false;
+    refreshLocalStatusUi();
+  }
+}
+
+async function syncAllChatsToDevice() {
+  if (_bgSyncRunning) { showToast("Синхронизация уже идёт..."); return; }
+  if (!allChats.length) { showToast("Нет диалогов для сохранения"); return; }
+  _bgSyncRunning = true;
+  showToast(`Сохранение ${allChats.length} чатов на устройство...`);
+  try {
+    for (let i = 0; i < allChats.length; i++) {
+      const c = allChats[i];
+      await refreshLocalStatusUi(`Сохранение ${i + 1}/${allChats.length}...`);
+      const url = `/api/chats/${encodeURIComponent(c.connection_id)}/${c.chat_id}/messages?filter=all`;
+      const res = await fetch(url, { headers: authHeaders() });
+      if (res.ok) {
+        const d = await res.json();
+        await LocalDB.putMessagesBundle(d.messages || [], c.owner_user_id || VIEWER_ID);
+        await LocalDB.markChatSynced(c.connection_id, c.chat_id, chatSyncSig(c));
+      }
+      await new Promise(r => setTimeout(r, 200));
+    }
+    const evRes = await fetch("/api/events-feed?kind=all&" + scopeParams().toString(), { headers: authHeaders() });
+    if (evRes.ok) {
+      const evData = await evRes.json();
+      await LocalDB.putMessagesBundle(evData.items || [], VIEWER_ID);
+    }
+    const mRes = await fetch("/api/media-feed?" + scopeParams().toString(), { headers: authHeaders() });
+    if (mRes.ok) {
+      const mData = await mRes.json();
+      await LocalDB.putMediaItems(mData.items || []);
+    }
+    showToast("Все диалоги сохранены на устройство");
+  } catch (_e) {
+    showToast("Ошибка во время синхронизации");
+  } finally {
+    _bgSyncRunning = false;
+    refreshLocalStatusUi();
+  }
+}
+
+async function exportLocalDbJson() {
+  const [chats, messages, events, media] = await Promise.all([
+    LocalDB.getAll("chats"),
+    LocalDB.getAll("messages"),
+    LocalDB.getAll("events"),
+    LocalDB.getAll("media"),
+  ]);
+  const payload = JSON.stringify({
+    exported_at: new Date().toISOString(),
+    viewer_id: VIEWER_ID,
+    chats,
+    messages,
+    events,
+    media,
+  }, null, 2);
+  const blob = new Blob([payload], { type: "application/json" });
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = objUrl;
+  a.download = `diath_local_${VIEWER_ID}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+  showToast("Локальная база экспортирована (.json)");
+}
+
+async function clearLocalDeviceDb() {
+  await LocalDB.clearAll();
+  lastChatsHash = "";
+  lastMsgsHash = "";
+  lastEventsHash = "";
+  lastMediaHash = "";
+  await refreshLocalStatusUi();
+  showToast("Локальный кэш устройства очищен");
+  loadChats(true);
+}
+
 async function loadChats(force = false) {
   const q = document.getElementById("searchInput").value.trim();
   const clearBtn = document.getElementById("clearSearchBtn");
@@ -1473,22 +1913,32 @@ async function loadChats(force = false) {
   const params = scopeParams();
   if (q) params.set("q", q);
 
-  const res = await fetch("/api/chats?" + params.toString(), { headers: authHeaders() });
-  if (res.status === 401) { location.href = "/"; return; }
-  const data = await res.json();
+  let data = null;
+  try {
+    const res = await fetch("/api/chats?" + params.toString(), { headers: authHeaders() });
+    if (res.status === 401) { location.href = "/"; return; }
+    if (res.ok) data = await res.json();
+  } catch (_e) {
+    await refreshLocalStatusUi("Офлайн · с устройства");
+    return;
+  }
+  if (!data) return;
 
-  const sig = JSON.stringify({ c: data.chats, s: data.summary });
+  await LocalDB.putChats(data.chats || []);
+  let mergedChats = data.chats || [];
+  if (!q) {
+    const allLocal = await LocalDB.getAll("chats");
+    mergedChats = filterCachedChats(allLocal, "");
+  }
+  const mergedSummary = q ? (data.summary || computeSummaryFromChats(mergedChats)) : computeSummaryFromChats(mergedChats);
+
+  const sig = JSON.stringify({ c: mergedChats, s: mergedSummary });
   if (!force && sig === lastChatsHash) return;
   lastChatsHash = sig;
 
-  allChats = data.chats || [];
-  summaryData = data.summary || summaryData;
-
-  document.getElementById("statTotal").textContent = (summaryData.total_messages || 0).toLocaleString("ru-RU");
-  document.getElementById("statDel").textContent = (summaryData.deleted_count || 0).toLocaleString("ru-RU");
-  document.getElementById("statEd").textContent = (summaryData.edited_count || 0).toLocaleString("ru-RU");
-  document.getElementById("statTtl").textContent = (summaryData.ttl_count || 0).toLocaleString("ru-RU");
-  updateDelBadges(summaryData.deleted_count || 0);
+  allChats = mergedChats;
+  summaryData = mergedSummary;
+  applyStatsToDom(summaryData);
 
   if (IS_ADMIN && data.owners) {
     const ownerSel = document.getElementById("ownerSelect");
@@ -1501,6 +1951,8 @@ async function loadChats(force = false) {
   }
   renderChats();
   renderSummary();
+  refreshLocalStatusUi();
+  if (!q) autoSyncChangedChats(data.chats || []);
 }
 
 function renderChats() {
@@ -1604,19 +2056,54 @@ function goBackToList() {
   renderChats();
 }
 
+function matchesMsgFilter(m, mf) {
+  if (mf === "deleted") return Boolean(m.deleted);
+  if (mf === "edited") return Number(m.edit_count || 0) > 0;
+  if (mf === "ttl") return Boolean(m.has_protected_content);
+  if (mf === "media") return Boolean(m.media_type && m.media_type !== "text");
+  return true;
+}
+
 async function loadMessages(scrollBottom = false) {
   if (!activeChat) return;
-  const url = `/api/chats/${encodeURIComponent(activeChat.connection_id)}/${activeChat.chat_id}/messages?filter=${msgFilter}`;
-  const res = await fetch(url, { headers: authHeaders() });
-  if (res.status === 401) { location.href = "/"; return; }
-  if (!res.ok) return;
-  const data = await res.json();
-  const msgs = data.messages || [];
+  const targetConn = activeChat.connection_id;
+  const targetChatId = activeChat.chat_id;
+  const chatKey = `${targetConn}|${targetChatId}`;
+  const chatMeta = allChats.find(c => c.connection_id === targetConn && c.chat_id === targetChatId);
+  const ownerId = chatMeta ? (chatMeta.owner_user_id || VIEWER_ID) : VIEWER_ID;
+
+  if (lastMsgsHash === "") {
+    const cachedMsgs = (await LocalDB.getMessagesByChat(chatKey)).filter(m => matchesMsgFilter(m, msgFilter));
+    if (cachedMsgs.length && activeChat && activeChat.connection_id === targetConn && activeChat.chat_id === targetChatId) {
+      lastMsgsHash = JSON.stringify(cachedMsgs);
+      rawMessages = cachedMsgs;
+      renderMessages(scrollBottom);
+    }
+  }
+
+  const url = `/api/chats/${encodeURIComponent(targetConn)}/${targetChatId}/messages?filter=${msgFilter}`;
+  let data = null;
+  try {
+    const res = await fetch(url, { headers: authHeaders() });
+    if (res.status === 401) { location.href = "/"; return; }
+    if (res.ok) data = await res.json();
+  } catch (_e) {
+    return;
+  }
+  if (!data || !activeChat || activeChat.connection_id !== targetConn || activeChat.chat_id !== targetChatId) return;
+
+  const netMsgs = data.messages || [];
+  await LocalDB.putMessagesBundle(netMsgs, ownerId);
+  const mergedLocal = (await LocalDB.getMessagesByChat(chatKey)).filter(m => matchesMsgFilter(m, msgFilter));
+  const msgs = mergedLocal.length >= netMsgs.length ? mergedLocal : netMsgs;
+
   const sig = JSON.stringify(msgs);
-  if (!scrollBottom && !pendingFocusMsgId && sig === lastMsgsHash) return;
+  if (!pendingFocusMsgId && sig === lastMsgsHash) return;
+  const firstRender = lastMsgsHash === "";
   lastMsgsHash = sig;
   rawMessages = msgs;
-  renderMessages(scrollBottom);
+  renderMessages(scrollBottom && firstRender);
+  refreshLocalStatusUi();
 }
 
 function passesDateFilter(ts, mode) {
@@ -1719,8 +2206,8 @@ function renderMessages(scrollBottom = false) {
 
   if (pendingFocusMsgId !== null) {
     const targetEl = document.getElementById(`msg-${pendingFocusMsgId}`);
-    pendingFocusMsgId = null;
     if (targetEl) {
+      pendingFocusMsgId = null;
       targetEl.scrollIntoView({ block: "center", behavior: "auto" });
       targetEl.classList.add("msg-focus");
       setTimeout(() => targetEl.classList.remove("msg-focus"), 2200);
@@ -1730,22 +2217,67 @@ function renderMessages(scrollBottom = false) {
   if (scrollBottom) box.scrollTop = box.scrollHeight;
 }
 
+function filterLocalEvents(list, kind, qLower) {
+  return list
+    .filter(item => {
+      if (!matchesActiveScope(item)) return false;
+      if (kind === "deleted" && !item.deleted) return false;
+      if (kind === "edited" && !(Number(item.edit_count || 0) > 0)) return false;
+      if (kind === "ttl" && !item.has_protected_content) return false;
+      if (kind === "all" && !item.deleted && !(Number(item.edit_count || 0) > 0) && !item.has_protected_content) return false;
+      if (qLower) {
+        const hit = (item.chat_title || "").toLowerCase().includes(qLower) ||
+                    (item.text || "").toLowerCase().includes(qLower) ||
+                    (item.sender_name || "").toLowerCase().includes(qLower) ||
+                    (item.edits || []).some(e => (e.old_text || "").toLowerCase().includes(qLower));
+        if (!hit) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => (Number(b.message_date || 0) - Number(a.message_date || 0)) || (Number(b.message_id || 0) - Number(a.message_id || 0)));
+}
+
 async function loadEventsFeed(force = false) {
+  const q = document.getElementById("eventsSearchInput").value.trim();
+  const qLower = q.toLowerCase();
+
+  if (force || lastEventsHash === "") {
+    const cachedEv = filterLocalEvents(await LocalDB.getAll("events"), eventsKind, qLower);
+    if (cachedEv.length) {
+      const localSig = JSON.stringify({ k: eventsKind, q, items: cachedEv });
+      if (localSig !== lastEventsHash) {
+        lastEventsHash = localSig;
+        eventsItems = cachedEv;
+        renderEventsFeed();
+      }
+    }
+  }
+
   const params = scopeParams();
   params.set("kind", eventsKind);
-  const q = document.getElementById("eventsSearchInput").value.trim();
   if (q) params.set("q", q);
 
-  const res = await fetch("/api/events-feed?" + params.toString(), { headers: authHeaders() });
-  if (res.status === 401) { location.href = "/"; return; }
-  if (!res.ok) return;
-  const data = await res.json();
-  const items = data.items || [];
+  let data = null;
+  try {
+    const res = await fetch("/api/events-feed?" + params.toString(), { headers: authHeaders() });
+    if (res.status === 401) { location.href = "/"; return; }
+    if (res.ok) data = await res.json();
+  } catch (_e) {
+    return;
+  }
+  if (!data) return;
+
+  const netItems = data.items || [];
+  await LocalDB.putMessagesBundle(netItems, VIEWER_ID);
+  const mergedEv = filterLocalEvents(await LocalDB.getAll("events"), eventsKind, qLower);
+  const items = mergedEv.length >= netItems.length ? mergedEv : netItems;
+
   const sig = JSON.stringify({ k: eventsKind, q, items });
   if (!force && sig === lastEventsHash) return;
   lastEventsHash = sig;
   eventsItems = items;
   renderEventsFeed();
+  refreshLocalStatusUi();
 }
 
 function renderEventsFeed() {
@@ -1812,17 +2344,44 @@ function openEventsKind(kind) {
 }
 
 async function loadMediaFeed(force = false) {
+  if (force || lastMediaHash === "") {
+    const cachedMedia = (await LocalDB.getAll("media"))
+      .filter(matchesActiveScope)
+      .sort((a, b) => (Number(b.message_date || 0) - Number(a.message_date || 0)) || (Number(b.message_id || 0) - Number(a.message_id || 0)));
+    if (cachedMedia.length) {
+      const localSig = JSON.stringify(cachedMedia);
+      if (localSig !== lastMediaHash) {
+        lastMediaHash = localSig;
+        mediaItems = cachedMedia;
+        renderMediaFeed();
+      }
+    }
+  }
+
   const params = scopeParams();
-  const res = await fetch("/api/media-feed?" + params.toString(), { headers: authHeaders() });
-  if (res.status === 401) { location.href = "/"; return; }
-  if (!res.ok) return;
-  const data = await res.json();
-  const items = data.items || [];
+  let data = null;
+  try {
+    const res = await fetch("/api/media-feed?" + params.toString(), { headers: authHeaders() });
+    if (res.status === 401) { location.href = "/"; return; }
+    if (res.ok) data = await res.json();
+  } catch (_e) {
+    return;
+  }
+  if (!data) return;
+
+  const netItems = data.items || [];
+  await LocalDB.putMediaItems(netItems);
+  const mergedMedia = (await LocalDB.getAll("media"))
+    .filter(matchesActiveScope)
+    .sort((a, b) => (Number(b.message_date || 0) - Number(a.message_date || 0)) || (Number(b.message_id || 0) - Number(a.message_id || 0)));
+  const items = mergedMedia.length >= netItems.length ? mergedMedia : netItems;
+
   const sig = JSON.stringify(items);
   if (!force && sig === lastMediaHash) return;
   lastMediaHash = sig;
   mediaItems = items;
   renderMediaFeed();
+  refreshLocalStatusUi();
 }
 
 function matchesMediaKind(item) {
@@ -2122,7 +2681,7 @@ window.addEventListener("keydown", (e) => {
 });
 
 syncMobileChatPanes();
-loadChats(true);
+bootLocalFirst();
 setInterval(() => {
   if (!liveEnabled) return;
   loadChats(false);
@@ -2165,7 +2724,7 @@ def _render_app_html(
         if is_admin
         else ""
     )
-    boot_json = json.dumps({"isAdmin": is_admin, "sessionToken": session_token})
+    boot_json = json.dumps({"viewerId": viewer_id, "isAdmin": is_admin, "sessionToken": session_token})
 
     ico_chat = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>'
     ico_trash = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>'
@@ -2194,7 +2753,7 @@ def _render_app_html(
             <span class="live-dot"></span><span class="live-lbl">Live</span>
           </button>
         </div>
-        <div class="brand-sub">ID: {viewer_id}</div>
+        <div class="brand-sub">ID: {viewer_id} · <span id="localSyncBadge">Локальная база</span></div>
       </div>
     </div>
 
@@ -2344,8 +2903,12 @@ def _render_app_html(
   <section id="summaryTabView" class="pane overlay-pane pane-hidden">
     <div class="summary-scroll">
       {admin_controls_block}
+      <div class="sum-card" id="localDeviceCard">
+        <h3>Хранение на устройстве</h3>
+        <div id="localDeviceBody" style="display:flex;flex-direction:column;gap:8px;font-size:12px;color:var(--muted);"></div>
+      </div>
       <div class="sum-card">
-        <h3>Облачное хранение</h3>
+        <h3>Облачное хранение медиа</h3>
         <div id="storageCardBody" style="display:flex;flex-direction:column;gap:8px;font-size:12px;color:var(--muted);"></div>
       </div>
       <div class="sum-card">
