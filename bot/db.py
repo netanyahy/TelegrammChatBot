@@ -1613,6 +1613,146 @@ class Database:
             )
         return items
 
+    async def web_list_events(
+        self,
+        viewer_user_id: int,
+        include_all_owners: bool = False,
+        owner_filter: int | None = None,
+        kind: str = "deleted",
+        search: str = "",
+        limit: int = 150,
+    ) -> list[dict[str, Any]]:
+        """List cross-chat deleted, edited, or protected (TTL) messages scoped by owner."""
+        where_parts: list[str] = []
+        params: list[Any] = []
+
+        if not include_all_owners:
+            where_parts.append("bc.user_id = ?")
+            params.append(viewer_user_id)
+        elif owner_filter is not None:
+            where_parts.append("bc.user_id = ?")
+            params.append(owner_filter)
+
+        if kind == "deleted":
+            where_parts.append("m.deleted = 1")
+        elif kind == "edited":
+            where_parts.append("m.edit_count > 0")
+        elif kind == "ttl":
+            where_parts.append("m.has_protected_content = 1")
+        else:
+            where_parts.append("(m.deleted = 1 OR m.edit_count > 0 OR m.has_protected_content = 1)")
+
+        cleaned_search = search.strip()[:128]
+        if cleaned_search:
+            esc_q = cleaned_search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            like = f"%{esc_q}%"
+            where_parts.append(
+                "(m.chat_title LIKE ? ESCAPE '\\' OR m.text LIKE ? ESCAPE '\\' OR m.sender_name LIKE ? ESCAPE '\\')"
+            )
+            params.extend([like, like, like])
+
+        safe_limit = max(1, min(int(limit), 300))
+        where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        params.append(safe_limit)
+
+        async with self.conn.execute(
+            f"""
+            SELECT
+                m.business_connection_id,
+                bc.user_id AS owner_user_id,
+                m.chat_id,
+                m.chat_title,
+                m.message_id,
+                m.sender_id,
+                m.sender_name,
+                m.sender_username,
+                m.is_outgoing,
+                m.media_type,
+                m.text,
+                m.file_id,
+                m.local_path,
+                m.has_protected_content,
+                m.message_date,
+                m.edit_count,
+                m.deleted
+            FROM messages m
+            JOIN business_connections bc
+              ON bc.connection_id = m.business_connection_id
+            {where_sql}
+            ORDER BY m.message_date DESC, m.message_id DESC
+            LIMIT ?
+            """,
+            params,
+        ) as cur:
+            rows = await cur.fetchall()
+
+        edited_pairs = [
+            (r["business_connection_id"], int(r["chat_id"]), int(r["message_id"]))
+            for r in rows
+            if int(r["edit_count"] or 0) > 0
+        ]
+        edits_by_key: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
+        if edited_pairs:
+            chat_ids = sorted({p[1] for p in edited_pairs})
+            msg_ids = sorted({p[2] for p in edited_pairs})
+            c_ph = ",".join("?" for _ in chat_ids)
+            m_ph = ",".join("?" for _ in msg_ids)
+            async with self.conn.execute(
+                f"""
+                SELECT business_connection_id, chat_id, message_id, old_text, new_text, edited_at
+                FROM message_edits
+                WHERE chat_id IN ({c_ph}) AND message_id IN ({m_ph})
+                ORDER BY edited_at ASC, id ASC
+                """,
+                (*chat_ids, *msg_ids),
+            ) as ecur:
+                edit_rows = await ecur.fetchall()
+            wanted_keys = set(edited_pairs)
+            for er in edit_rows:
+                key = (er["business_connection_id"], int(er["chat_id"]), int(er["message_id"]))
+                if key in wanted_keys:
+                    edits_by_key.setdefault(key, []).append(
+                        {
+                            "old_text": er["old_text"],
+                            "new_text": er["new_text"],
+                            "edited_at": int(er["edited_at"]),
+                        }
+                    )
+
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            mid = int(r["message_id"])
+            cid = r["business_connection_id"]
+            chat_id = int(r["chat_id"])
+            has_local = bool(r["local_path"] and Path(r["local_path"]).is_file())
+            has_media = (r["media_type"] != "text") and (has_local or bool(r["file_id"]))
+            items.append(
+                {
+                    "connection_id": cid,
+                    "owner_user_id": int(r["owner_user_id"]),
+                    "chat_id": chat_id,
+                    "chat_title": r["chat_title"],
+                    "message_id": mid,
+                    "sender_name": r["sender_name"],
+                    "sender_username": r["sender_username"],
+                    "is_outgoing": bool(r["is_outgoing"]),
+                    "media_type": r["media_type"],
+                    "text": r["text"],
+                    "has_media": has_media,
+                    "media_url": (
+                        f"/api/media/{urlparse.quote(cid, safe='')}/{chat_id}/{mid}"
+                        if has_media
+                        else None
+                    ),
+                    "has_protected_content": bool(r["has_protected_content"]),
+                    "message_date": int(r["message_date"]),
+                    "edit_count": int(r["edit_count"] or 0),
+                    "deleted": bool(r["deleted"]),
+                    "edits": edits_by_key.get((cid, chat_id, mid), []),
+                }
+            )
+        return items
+
     async def web_get_chat_messages(
         self,
         connection_id: str,

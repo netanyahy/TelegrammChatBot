@@ -282,23 +282,23 @@ def _format_export_html(brand_name: str, chat_title: str, messages: list[dict[st
 <html lang="ru"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>{safe_brand} · {safe_title}</title>
 <style>
-  body {{ margin:0; padding:24px; background:#111215; color:#f3f4f6; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }}
+  body {{ margin:0; padding:24px; background:#0b0c0e; color:#eceff4; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }}
   .wrap {{ max-width:760px; margin:0 auto; }}
-  h1 {{ font-size:20px; margin:0 0 6px; }}
-  .sub {{ color:#9ca3af; font-size:13px; margin-bottom:20px; }}
-  .msg {{ background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.12); border-radius:16px; padding:12px 14px; margin-bottom:10px; }}
-  .msg.out {{ background:rgba(255,255,255,0.11); }}
-  .msg.del {{ border-left:3px solid #f87171; background:rgba(248,113,113,0.12); }}
-  .msg.ed {{ border-left:3px solid #fbbf24; }}
-  .top {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:12px; color:#d1d5db; margin-bottom:6px; }}
-  .top span:last-child {{ margin-left:auto; color:#9ca3af; font-size:11px; }}
+  h1 {{ font-size:20px; margin:0 0 6px; font-weight:600; }}
+  .sub {{ color:#8b93a1; font-size:13px; margin-bottom:20px; }}
+  .msg {{ background:#14171c; border:1px solid #252931; border-radius:8px; padding:12px 14px; margin-bottom:10px; }}
+  .msg.out {{ background:#1a1e25; border-color:#2b313c; }}
+  .msg.del {{ border-left:3px solid #d9534f; background:#1b1213; }}
+  .msg.ed {{ border-left:3px solid #d29922; }}
+  .top {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:12px; color:#c8ced8; margin-bottom:6px; }}
+  .top span:last-child {{ margin-left:auto; color:#8b93a1; font-size:11px; }}
   .txt {{ white-space:pre-wrap; line-height:1.45; font-size:14px; }}
-  .edits {{ margin-top:8px; padding:8px 10px; border-radius:10px; background:rgba(0,0,0,0.28); font-size:12px; color:#d1d5db; }}
-  .b {{ font-size:10px; padding:2px 6px; border-radius:999px; font-weight:600; }}
-  .b-del {{ background:rgba(248,113,113,0.2); color:#fca5a5; }}
-  .b-ed {{ background:rgba(251,191,36,0.18); color:#fde68a; }}
-  .b-ttl {{ background:rgba(192,132,252,0.2); color:#e9d5ff; }}
-  .b-med {{ background:rgba(255,255,255,0.12); color:#e5e7eb; }}
+  .edits {{ margin-top:8px; padding:8px 10px; border-radius:6px; background:#0f1115; border:1px solid #252931; font-size:12px; color:#c8ced8; }}
+  .b {{ font-size:10px; padding:2px 6px; border-radius:4px; font-weight:600; letter-spacing:.02em; }}
+  .b-del {{ background:#281517; color:#e07a75; border:1px solid #452326; }}
+  .b-ed {{ background:#261f12; color:#dfb356; border:1px solid #42351b; }}
+  .b-ttl {{ background:#132620; color:#6bc4a6; border:1px solid #21453a; }}
+  .b-med {{ background:#1f232a; color:#c8ced8; border:1px solid #2f3540; }}
 </style></head><body><div class="wrap">
 <h1>{safe_brand} · {safe_title}</h1>
 <div class="sub">Экспортировано сообщений: {len(messages)}</div>
@@ -496,6 +496,31 @@ def build_web_app(config: Config, db: Database, bot: Any = None) -> web.Applicat
         )
         return web.json_response({"items": items})
 
+    async def api_events_feed(request: web.Request) -> web.Response:
+        auth = await _get_authenticated_user(request, db, config)
+        if auth is None:
+            return web.json_response({"error": "unauthorized"}, status=401)
+        uid, is_admin, _, _ = auth
+
+        scope = request.query.get("scope", "mine")
+        owner_raw = request.query.get("owner_id", "")
+        include_all = is_admin and scope == "all"
+        owner_filter = _parse_int(owner_raw) if (include_all and owner_raw.strip()) else None
+        kind = request.query.get("kind", "deleted").strip().lower()
+        if kind not in ("deleted", "edited", "ttl", "all"):
+            kind = "deleted"
+        search = request.query.get("q", "")
+
+        items = await db.web_list_events(
+            viewer_user_id=uid,
+            include_all_owners=include_all,
+            owner_filter=owner_filter,
+            kind=kind,
+            search=search,
+            limit=150,
+        )
+        return web.json_response({"items": items})
+
     async def api_messages(request: web.Request) -> web.Response:
         auth = await _get_authenticated_user(request, db, config)
         if auth is None:
@@ -661,6 +686,7 @@ def build_web_app(config: Config, db: Database, bot: Any = None) -> web.Applicat
     app.router.add_post("/api/browser-link", api_browser_link)
     app.router.add_get("/api/chats", api_chats)
     app.router.add_get("/api/media-feed", api_media_feed)
+    app.router.add_get("/api/events-feed", api_events_feed)
     app.router.add_get("/api/chats/{conn_id}/{chat_id}/messages", api_messages)
     app.router.add_get("/api/chats/{conn_id}/{chat_id}/export", api_export)
     app.router.add_get("/api/media/{conn_id}/{chat_id}/{message_id}", api_media)
@@ -682,39 +708,32 @@ def _render_webapp_gate_html(
 <title>{safe_brand} · Mini App</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-  @keyframes fadePop {{
-    from {{ opacity:0; transform:translateY(12px) scale(.97); }}
-    to {{ opacity:1; transform:translateY(0) scale(1); }}
-  }}
+  * {{ box-sizing:border-box; }}
   body {{
-    margin:0; min-height:100vh; display:grid; place-items:center;
-    background:radial-gradient(60% 45% at 25% 15%, rgba(255,255,255,.08), transparent 65%), #111215;
-    color:#f3f4f6; font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","Segoe UI",Roboto,sans-serif;
+    margin:0; min-height:100vh; display:grid; place-items:center; padding:16px;
+    background:#0b0c0e; color:#eceff4;
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
   }}
   .card {{
-    max-width:410px; width:90%; border-radius:26px; padding:28px;
-    background:linear-gradient(180deg, rgba(255,255,255,.09), rgba(255,255,255,.035));
-    backdrop-filter:blur(26px) saturate(165%); -webkit-backdrop-filter:blur(26px) saturate(165%);
-    border:1px solid rgba(255,255,255,.15);
-    box-shadow:inset 0 1px 0 rgba(255,255,255,.22), 0 24px 60px rgba(0,0,0,.55);
-    animation:fadePop .42s cubic-bezier(.22,1.24,.36,1) both;
+    max-width:410px; width:100%; border-radius:10px; padding:24px;
+    background:#121417; border:1px solid #252931;
   }}
   .badge {{
-    display:inline-block; font-size:11px; font-weight:600; letter-spacing:.08em;
-    color:#d1d5db; background:rgba(255,255,255,.08); border:1px solid rgba(255,255,255,.14);
-    padding:4px 10px; border-radius:999px; margin-bottom:14px;
+    display:inline-block; font-size:11px; font-weight:600; letter-spacing:.06em;
+    color:#8b93a1; background:#181b20; border:1px solid #2b303a;
+    padding:3px 9px; border-radius:4px; margin-bottom:14px;
   }}
-  h1 {{ margin:0 0 10px; font-size:21px; font-weight:600; color:#f9fafb; }}
-  p {{ margin:0; line-height:1.55; color:#9ca3af; font-size:14px; }}
+  h1 {{ margin:0 0 8px; font-size:19px; font-weight:600; color:#eceff4; }}
+  p {{ margin:0; line-height:1.55; color:#8b93a1; font-size:14px; }}
   .err {{
-    background:rgba(248,113,113,.15); border:1px solid rgba(248,113,113,.3);
-    color:#fca5a5; padding:10px 12px; border-radius:14px; margin-bottom:14px; font-size:13px;
+    background:#201415; border:1px solid #3e2022;
+    color:#e07a75; padding:10px 12px; border-radius:6px; margin-bottom:14px; font-size:13px;
   }}
 </style>
 </head>
 <body>
   <div class="card">
-    <div class="badge">{safe_brand.upper()} · LIQUID GLASS</div>
+    <div class="badge">{safe_brand.upper()} · ARCHIVE</div>
     <h1 id="title">Проверка доступа Telegram...</h1>
     {err_block}
     <p id="msg">Если вы открыли эту страницу из браузера, нажмите кнопку <b>Открыть архив в Telegram</b> внутри бота.</p>
@@ -729,6 +748,10 @@ def _render_webapp_gate_html(
   tg.ready();
   tg.expand();
   try {{
+    if (tg.setHeaderColor) tg.setHeaderColor("#121417");
+    if (tg.setBackgroundColor) tg.setBackgroundColor("#0b0c0e");
+  }} catch (_e) {{}}
+  try {{
     const res = await fetch("/api/webapp-auth", {{
       method: "POST",
       headers: {{ "Content-Type": "application/json" }},
@@ -741,7 +764,7 @@ def _render_webapp_gate_html(
     }}
     if (data.error === "no_access") {{
       document.getElementById("title").textContent = "Доступ не активирован";
-      document.getElementById("msg").innerHTML = "Активируйте доступ к {safe_brand} за <b>{price_stars} ⭐️ Telegram Stars</b> в чате бота (/start) или попросите администратора добавить вас.";
+      document.getElementById("msg").innerHTML = "Активируйте доступ к {safe_brand} за <b>{price_stars} Telegram Stars</b> в чате бота (/start) или попросите администратора добавить вас.";
       return;
     }}
     document.getElementById("title").textContent = "Ошибка авторизации";
@@ -754,6 +777,1359 @@ def _render_webapp_gate_html(
 </script>
 </body>
 </html>"""
+
+
+_APP_CSS = r"""
+  :root {
+    --bg: #0b0c0e;
+    --surface: #121417;
+    --elevated: #181b20;
+    --hover: #1f232a;
+    --active: #252a33;
+    --border: #252931;
+    --border-strong: #343a45;
+    --text: #eceff4;
+    --muted: #8b93a1;
+    --dim: #5f6775;
+    --del-bg: #1d1213;
+    --del-bd: #3f2224;
+    --del-fg: #e07a75;
+    --del-bar: #d9534f;
+    --ed-bg: #1f1a10;
+    --ed-bd: #3d311a;
+    --ed-fg: #dfb356;
+    --ed-bar: #d29922;
+    --ttl-bg: #11221c;
+    --ttl-bd: #21453a;
+    --ttl-fg: #6bc4a6;
+    --ttl-bar: #3fb984;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  body {
+    height: 100dvh; display: flex; flex-direction: column; overflow: hidden;
+  }
+  button, select, input {
+    font: inherit; color: var(--text); outline: none;
+  }
+  button {
+    cursor: pointer; border: 1px solid var(--border); background: var(--elevated);
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+  button:hover { background: var(--hover); border-color: var(--border-strong); }
+  button:active { opacity: 0.88; }
+
+  /* Header */
+  header {
+    background: var(--surface); border-bottom: 1px solid var(--border);
+    flex-shrink: 0; z-index: 10;
+  }
+  .hdr-inner {
+    max-width: 1440px; width: 100%; margin: 0 auto;
+    padding: 8px 16px; min-height: 52px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .logo {
+    width: 32px; height: 32px; border-radius: 7px; flex-shrink: 0;
+    display: grid; place-items: center; font-size: 12px; font-weight: 700;
+    background: var(--elevated); border: 1px solid var(--border-strong); color: var(--text);
+    letter-spacing: 0.03em;
+  }
+  .brand-title {
+    font-size: 14px; font-weight: 600; color: var(--text);
+    display: flex; align-items: center; gap: 8px; white-space: nowrap;
+  }
+  .brand-sub { font-size: 11px; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .live-badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 11px; font-weight: 500; padding: 2px 8px; border-radius: 5px;
+    background: var(--elevated); border: 1px solid var(--border); color: var(--muted);
+  }
+  .live-dot { width: 6px; height: 6px; border-radius: 50%; background: #47b881; }
+  .live-badge.off .live-dot { background: var(--dim); }
+  .live-badge.off { color: var(--dim); }
+
+  .desktop-tabs { display: none; }
+  .hdr-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .btn-flat {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 6px 10px; border-radius: 6px; font-size: 12px; font-weight: 500;
+    background: var(--elevated); border: 1px solid var(--border); color: var(--text);
+    text-decoration: none; white-space: nowrap;
+  }
+  .btn-flat:hover { background: var(--hover); border-color: var(--border-strong); }
+  .btn-flat.active {
+    background: var(--text); color: var(--bg); border-color: var(--text); font-weight: 600;
+  }
+  .btn-danger-soft {
+    background: var(--del-bg); border-color: var(--del-bd); color: var(--del-fg);
+  }
+  .btn-danger-soft:hover {
+    background: #291719; border-color: #542c2f;
+  }
+  .btn-danger-soft.active {
+    background: var(--del-bar); border-color: var(--del-bar); color: #ffffff;
+  }
+
+  /* KPI Summary Bar */
+  .kpi-wrap {
+    background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0;
+  }
+  .kpi-bar {
+    max-width: 1440px; width: 100%; margin: 0 auto;
+    padding: 6px 16px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
+  }
+  .kpi-cell {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 6px 10px; border-radius: 6px;
+    background: var(--bg); border: 1px solid var(--border);
+    text-align: left;
+  }
+  .kpi-cell:hover { background: var(--elevated); border-color: var(--border-strong); }
+  .kpi-lbl { font-size: 11px; color: var(--muted); white-space: nowrap; }
+  .kpi-val { font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); }
+  .kpi-val.del { color: var(--del-fg); }
+  .kpi-val.ed { color: var(--ed-fg); }
+  .kpi-val.ttl { color: var(--ttl-fg); }
+
+  /* Workspace */
+  .workspace {
+    flex: 1; min-height: 0; width: 100%; max-width: 1440px; margin: 0 auto;
+    position: relative; display: flex; overflow: hidden; background: var(--bg);
+  }
+  .pane {
+    display: flex; flex-direction: column; min-height: 0; width: 100%; background: var(--bg);
+  }
+  .sidebar-pane { background: var(--surface); }
+  .pane-hidden { display: none !important; }
+
+  .desktop-tabs .nav-badge {
+    font-size: 10px; font-weight: 600; padding: 1px 5px; border-radius: 4px;
+    background: var(--del-bg); color: var(--del-fg); border: 1px solid var(--del-bd);
+    font-variant-numeric: tabular-nums;
+  }
+  .desktop-tab.active .nav-badge {
+    background: var(--bg); color: var(--text); border-color: var(--bg);
+  }
+
+  @media (min-width: 860px) {
+    .hdr-inner { padding: 8px 20px; }
+    .kpi-bar { padding: 6px 20px; gap: 8px; }
+    .workspace { border-left: 1px solid var(--border); border-right: 1px solid var(--border); }
+    .sidebar-pane { width: 350px; flex-shrink: 0; border-right: 1px solid var(--border); }
+    .main-pane { flex: 1; }
+    .back-only-mobile { display: none !important; }
+    .mobile-nav { display: none !important; }
+    .desktop-tabs {
+      display: flex; align-items: center; gap: 4px; padding: 3px; border-radius: 8px;
+      background: var(--bg); border: 1px solid var(--border);
+    }
+    .desktop-tab {
+      border: 1px solid transparent; background: transparent; color: var(--muted);
+      padding: 5px 12px; border-radius: 6px; font-size: 12px; font-weight: 500;
+      display: inline-flex; align-items: center; gap: 6px;
+    }
+    .desktop-tab:hover { color: var(--text); background: var(--elevated); border-color: transparent; }
+    .desktop-tab.active {
+      background: var(--text); color: var(--bg); border-color: var(--text); font-weight: 600;
+    }
+    .overlay-pane {
+      position: absolute; inset: 0; z-index: 15; background: var(--bg);
+    }
+    .msg-wrap { max-width: 72% !important; }
+    .media-grid { grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)) !important; padding: 16px 20px !important; }
+    .summary-scroll { max-width: 960px; width: 100%; margin: 0 auto; padding: 16px 20px !important; }
+  }
+
+  @media (max-width: 859px) {
+    .hdr-inner { padding: 7px 12px; }
+    .kpi-bar { padding: 6px 12px; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+    .kpi-cell { flex-direction: column; align-items: flex-start; gap: 1px; padding: 5px 7px; }
+    .kpi-val { font-size: 13px; }
+    .kpi-lbl { font-size: 10px; }
+    .pane-mobile-hide { display: none !important; }
+  }
+
+  /* Controls & Inputs */
+  .controls-pad {
+    padding: 10px 12px; border-bottom: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; background: var(--surface);
+  }
+  .search-box {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 7px;
+    padding: 6px 10px; display: flex; align-items: center; gap: 7px;
+  }
+  .search-box:focus-within { border-color: var(--border-strong); }
+  .search-box svg { color: var(--dim); flex-shrink: 0; }
+  .search-box input {
+    background: transparent; border: none; width: 100%; font-size: 13px; color: var(--text); min-width: 0;
+  }
+  .search-box input::placeholder { color: var(--dim); }
+  .clear-btn {
+    border: none; background: transparent; color: var(--dim); padding: 0 3px; font-size: 14px; line-height: 1;
+  }
+  .clear-btn:hover { background: transparent; color: var(--text); border-color: transparent; }
+
+  select {
+    background: var(--elevated); border: 1px solid var(--border); border-radius: 7px;
+    padding: 6px 9px; font-size: 12px; color: var(--text);
+  }
+  select:hover { border-color: var(--border-strong); }
+
+  .chips-row { display: flex; gap: 5px; overflow-x: auto; scrollbar-width: none; }
+  .chips-row::-webkit-scrollbar { display: none; }
+  .chip {
+    border-radius: 6px; padding: 4px 10px; font-size: 11.5px; font-weight: 500;
+    color: var(--muted); background: var(--elevated); border: 1px solid var(--border);
+    white-space: nowrap; flex-shrink: 0;
+  }
+  .chip:hover { color: var(--text); background: var(--hover); }
+  .chip.active {
+    background: var(--text); color: var(--bg); border-color: var(--text); font-weight: 600;
+  }
+
+  /* Scroll Areas */
+  .scroll-area {
+    flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px 18px;
+    display: flex; flex-direction: column; gap: 7px;
+  }
+  .scroll-area > * { flex-shrink: 0; }
+  .scroll-area::-webkit-scrollbar { width: 6px; }
+  .scroll-area::-webkit-scrollbar-thumb { background: #2a2f39; border-radius: 3px; }
+  .scroll-area::-webkit-scrollbar-thumb:hover { background: #3b4250; }
+
+  /* Sidebar Chat Row */
+  .chat-card {
+    border-radius: 8px; padding: 9px 11px; display: flex; align-items: center; gap: 10px;
+    background: var(--elevated); border: 1px solid var(--border); cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
+  }
+  .chat-card:hover { background: var(--hover); border-color: var(--border-strong); }
+  .chat-card.selected { background: var(--active); border-color: #4b5464; }
+  .avatar {
+    width: 38px; height: 38px; border-radius: 8px;
+    background: var(--surface); border: 1px solid var(--border-strong);
+    display: grid; place-items: center; font-size: 12px; font-weight: 700;
+    color: var(--text); flex-shrink: 0;
+  }
+  .chat-meta { flex: 1; min-width: 0; }
+  .chat-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .chat-name {
+    font-size: 13.5px; font-weight: 600; color: var(--text);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .chat-time { font-size: 11px; color: var(--dim); flex-shrink: 0; font-variant-numeric: tabular-nums; }
+  .chat-prev {
+    font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; margin-top: 2px;
+  }
+  .badges { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 5px; }
+  .tag {
+    font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 4px;
+    letter-spacing: 0.02em; font-variant-numeric: tabular-nums;
+  }
+  .tag-del { background: var(--del-bg); color: var(--del-fg); border: 1px solid var(--del-bd); }
+  .tag-ed { background: var(--ed-bg); color: var(--ed-fg); border: 1px solid var(--ed-bd); }
+  .tag-ttl { background: var(--ttl-bg); color: var(--ttl-fg); border: 1px solid var(--ttl-bd); }
+  .tag-cnt { background: var(--surface); color: var(--muted); border: 1px solid var(--border); }
+
+  /* Thread Header & Messages */
+  .thread-hdr {
+    padding: 10px 14px; border-bottom: 1px solid var(--border);
+    background: var(--surface); display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;
+  }
+  .thread-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .thread-left { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
+  .thread-title {
+    font-size: 14.5px; font-weight: 600; color: var(--text);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .thread-sub {
+    font-size: 11.5px; color: var(--muted);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .thread-actions { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
+  .thread-search-row { display: flex; gap: 6px; align-items: center; }
+  .thread-search-row .search-box { flex: 1; padding: 5px 9px; }
+  .thread-search-row .search-box input { font-size: 12.5px; }
+
+  .day-sep { display: flex; justify-content: center; margin: 6px 0; }
+  .day-sep span {
+    font-size: 11px; font-weight: 500; color: var(--muted);
+    background: var(--surface); border: 1px solid var(--border);
+    padding: 3px 10px; border-radius: 5px;
+  }
+
+  .msg-wrap { display: flex; flex-direction: column; max-width: 88%; }
+  .msg-wrap.in { align-self: flex-start; }
+  .msg-wrap.out { align-self: flex-end; }
+  .bubble {
+    border-radius: 9px; padding: 9px 12px; word-break: break-word;
+    background: var(--surface); border: 1px solid var(--border);
+    transition: border-color 0.25s ease, outline-color 0.25s ease;
+  }
+  .msg-wrap.out .bubble { background: #161a20; border-color: #2c333f; }
+  .bubble.is-ttl { border-left: 3px solid var(--ttl-bar); }
+  .bubble.is-edited { border-left: 3px solid var(--ed-bar); }
+  .bubble.is-deleted {
+    border-left: 3px solid var(--del-bar); background: var(--del-bg); border-color: var(--del-bd);
+  }
+  .msg-focus .bubble {
+    outline: 2px solid var(--text); outline-offset: 2px;
+  }
+  .msg-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 5px; font-size: 11.5px; }
+  .sender { font-weight: 600; color: #d7dce4; }
+  .copy-mini {
+    margin-left: auto; border: 1px solid var(--border); background: var(--elevated);
+    color: var(--muted); font-size: 10.5px; padding: 2px 7px; border-radius: 4px;
+  }
+  .copy-mini:hover { color: var(--text); background: var(--hover); }
+  .msg-text { font-size: 13.5px; line-height: 1.48; white-space: pre-wrap; color: var(--text); }
+  .msg-time {
+    font-size: 10.5px; color: var(--dim); text-align: right; margin-top: 5px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Accordion Edit History */
+  .accordion {
+    margin-top: 8px; border-radius: 6px; padding: 6px 9px;
+    background: var(--bg); border: 1px solid var(--border); font-size: 12px;
+  }
+  .acc-btn {
+    width: 100%; background: transparent; border: none; padding: 0;
+    color: var(--ed-fg); font-size: 11.5px; font-weight: 600;
+    display: flex; align-items: center; justify-content: space-between; text-align: left;
+  }
+  .acc-btn:hover { background: transparent; border-color: transparent; }
+  .acc-chev { font-size: 10px; transition: transform 0.16s ease; }
+  .accordion.open .acc-chev { transform: rotate(90deg); }
+  .acc-body { display: none; }
+  .accordion.open .acc-body { display: block; }
+  .acc-list {
+    margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 12px;
+  }
+  .acc-list b { color: var(--text); font-weight: 600; }
+
+  /* Media Elements */
+  .media-box { margin: 4px 0; display: flex; flex-direction: column; gap: 6px; }
+  .media-box img {
+    max-width: 280px; max-height: 300px; border-radius: 7px;
+    border: 1px solid var(--border); cursor: pointer; display: block;
+  }
+  .media-box video {
+    max-width: 280px; max-height: 320px; border-radius: 7px;
+    border: 1px solid var(--border); background: #000; display: block;
+  }
+  .media-box video.circle { width: 196px; height: 196px; border-radius: 50%; object-fit: cover; }
+  .media-box audio { max-width: 260px; width: 100%; height: 34px; }
+  .media-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .dl-btn {
+    display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: 5px;
+    font-size: 11px; font-weight: 500; color: var(--text); text-decoration: none;
+    border: 1px solid var(--border); background: var(--elevated);
+  }
+  .dl-btn:hover { background: var(--hover); border-color: var(--border-strong); }
+
+  /* Subbar & Cross-Chat Events Feed */
+  .subbar {
+    padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--surface);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+  .subbar-right { display: flex; align-items: center; gap: 6px; flex: 1; max-width: 380px; min-width: 200px; }
+  .subbar-right .search-box { flex: 1; }
+  .ev-scroll {
+    flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px 20px;
+  }
+  .ev-scroll::-webkit-scrollbar { width: 6px; }
+  .ev-scroll::-webkit-scrollbar-thumb { background: #2a2f39; border-radius: 3px; }
+  .ev-list {
+    max-width: 960px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; gap: 9px;
+  }
+  .ev-card {
+    border-radius: 8px; padding: 12px 14px; background: var(--surface);
+    border: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px;
+  }
+  .ev-card.is-ttl { border-left: 3px solid var(--ttl-bar); }
+  .ev-card.is-edited { border-left: 3px solid var(--ed-bar); }
+  .ev-card.is-deleted { border-left: 3px solid var(--del-bar); background: var(--del-bg); border-color: var(--del-bd); }
+  .ev-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .ev-who { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
+  .ev-chat { font-size: 13.5px; font-weight: 600; color: var(--text); }
+  .ev-sender { font-size: 12px; color: var(--muted); }
+  .ev-time { font-size: 11px; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .ev-diff {
+    padding: 8px 10px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted);
+  }
+  .ev-foot { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+  /* Media Grid */
+  .media-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(155px, 1fr)); gap: 10px;
+    padding: 12px 14px 20px; overflow-y: auto; flex: 1; min-height: 0; align-content: start;
+  }
+  .media-grid::-webkit-scrollbar { width: 6px; }
+  .media-grid::-webkit-scrollbar-thumb { background: #2a2f39; border-radius: 3px; }
+  .media-tile {
+    border-radius: 8px; padding: 8px; background: var(--surface); border: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .media-thumb {
+    width: 100%; height: 124px; border-radius: 6px; object-fit: cover;
+    background: var(--bg); border: 1px solid var(--border); cursor: pointer;
+  }
+
+  /* Summary & Admin */
+  .summary-scroll {
+    flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px 20px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .sum-card {
+    border-radius: 8px; padding: 14px; background: var(--surface); border: 1px solid var(--border);
+  }
+  .sum-card h3 { margin: 0 0 10px; font-size: 13.5px; font-weight: 600; color: var(--text); }
+  .sum-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  @media (min-width: 640px) { .sum-grid { grid-template-columns: repeat(3, 1fr); } }
+  .sum-kpi {
+    border-radius: 6px; padding: 10px 12px; background: var(--elevated); border: 1px solid var(--border);
+  }
+  .sum-kpi strong { display: block; font-size: 18px; color: var(--text); font-variant-numeric: tabular-nums; }
+  .sum-kpi span { font-size: 11.5px; color: var(--muted); }
+  .admin-panel {
+    border-radius: 8px; padding: 12px 14px; background: var(--surface); border: 1px solid var(--border);
+  }
+  .admin-label { font-size: 12px; font-weight: 600; color: var(--text); margin-bottom: 8px; }
+  .admin-row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .top-chat-row {
+    border-radius: 6px; padding: 9px 11px; background: var(--elevated); border: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center; gap: 8px; cursor: pointer;
+  }
+  .top-chat-row:hover { background: var(--hover); border-color: var(--border-strong); }
+
+  /* Mobile Docked Navigation Bar */
+  .mobile-nav {
+    display: flex; align-items: stretch; gap: 4px; flex-shrink: 0;
+    background: var(--surface); border-top: 1px solid var(--border);
+    padding: 5px 8px max(6px, env(safe-area-inset-bottom)); z-index: 20;
+  }
+  .m-tab {
+    flex: 1; border: 1px solid transparent; background: transparent; color: var(--muted);
+    border-radius: 7px; padding: 6px 4px;
+    display: flex; flex-direction: column; align-items: center; gap: 3px;
+    font-size: 10.5px; font-weight: 500; position: relative;
+  }
+  .m-tab:hover { background: var(--elevated); border-color: transparent; }
+  .m-tab.active {
+    background: var(--elevated); border-color: var(--border-strong); color: var(--text); font-weight: 600;
+  }
+  .m-badge {
+    position: absolute; top: 3px; right: 14%;
+    font-size: 9px; font-weight: 700; padding: 0 4px; border-radius: 4px;
+    background: var(--del-bg); color: var(--del-fg); border: 1px solid var(--del-bd);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Empty States, Lightbox & Toast */
+  .empty {
+    margin: auto; text-align: center; color: var(--muted);
+    padding: 36px 18px; font-size: 13px; line-height: 1.55; max-width: 360px;
+  }
+  .empty-actions { margin-top: 12px; display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; }
+  .lightbox {
+    position: fixed; inset: 0; background: rgba(8, 9, 11, 0.94);
+    display: none; flex-direction: column; align-items: center; justify-content: center;
+    z-index: 99; padding: 16px; gap: 12px;
+  }
+  .lightbox-top {
+    width: 100%; max-width: 960px; display: flex; justify-content: flex-end; gap: 8px;
+  }
+  .lightbox img {
+    max-width: 94vw; max-height: calc(100vh - 96px); border-radius: 6px;
+    border: 1px solid var(--border);
+  }
+  #toast {
+    position: fixed; bottom: 64px; left: 50%; transform: translateX(-50%);
+    z-index: 80; padding: 7px 14px; border-radius: 6px;
+    background: var(--elevated); border: 1px solid var(--border-strong);
+    color: var(--text); font-size: 12px; font-weight: 500; white-space: nowrap;
+    transition: opacity 0.16s ease;
+  }
+  #toast.hide { opacity: 0; pointer-events: none; }
+  #toast.show { opacity: 1; }
+"""
+
+
+_APP_JS = r"""
+const IS_ADMIN = Boolean(BOOT.isAdmin);
+const SESSION_TOKEN = String(BOOT.sessionToken || "");
+const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+
+if (tg) {
+  tg.ready();
+  tg.expand();
+  try {
+    if (tg.setHeaderColor) tg.setHeaderColor("#121417");
+    if (tg.setBackgroundColor) tg.setBackgroundColor("#0b0c0e");
+  } catch (_e) {}
+  const pcBtn = document.getElementById("openPcBtn");
+  if (pcBtn && SESSION_TOKEN) pcBtn.style.display = "inline-flex";
+  if (tg.BackButton) {
+    tg.BackButton.onClick(() => {
+      if (currentTab !== "chats") {
+        switchTab("chats");
+      } else if (activeChat) {
+        goBackToList();
+      }
+    });
+  }
+}
+if (location.search.includes("t=")) {
+  history.replaceState({}, "", "/");
+}
+
+let allChats = [];
+let summaryData = { chats_count: 0, total_messages: 0, deleted_count: 0, edited_count: 0, ttl_count: 0, media_count: 0 };
+let rawMessages = [];
+let eventsItems = [];
+let mediaItems = [];
+let copyStore = new Map();
+
+let chatFilter = "all";
+let msgFilter = "all";
+let eventsKind = "deleted";
+let mediaKind = "all";
+let mediaOnlySpecial = false;
+
+let activeChat = null;
+let pendingFocusMsgId = null;
+let currentTab = "chats";
+let liveEnabled = true;
+
+let lastChatsHash = "";
+let lastMsgsHash = "";
+let lastEventsHash = "";
+let lastMediaHash = "";
+
+function isDesktop() { return window.innerWidth >= 860; }
+
+function authHeaders() {
+  const h = { "X-DiaTh-Requested-With": "1" };
+  if (SESSION_TOKEN) h["X-DiaTh-Token"] = SESSION_TOKEN;
+  return h;
+}
+
+function withToken(url, extra = "") {
+  let out = url;
+  if (extra) out += (out.includes("?") ? "&" : "?") + extra;
+  return out;
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+}
+
+function fmtTime(ts) {
+  if (!ts) return "";
+  return new Date(ts * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+}
+
+function fmtShort(ts) {
+  if (!ts) return "";
+  return new Date(ts * 1000).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+
+function fmtFull(ts) {
+  if (!ts) return "";
+  return new Date(ts * 1000).toLocaleString("ru-RU", {
+    day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit"
+  });
+}
+
+function dayKey(ts) {
+  const d = new Date(ts * 1000);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function dayLabel(ts) {
+  const k = dayKey(ts);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (k === dayKey(nowSec)) return "Сегодня";
+  if (k === dayKey(nowSec - 86400)) return "Вчера";
+  return new Date(ts * 1000).toLocaleDateString("ru-RU", { day: "numeric", month: "long", year: "numeric" });
+}
+
+function syncBackButton() {
+  if (!tg || !tg.BackButton) return;
+  const needBack = currentTab !== "chats" || (!isDesktop() && activeChat !== null);
+  if (needBack) tg.BackButton.show();
+  else tg.BackButton.hide();
+}
+
+function syncMobileChatPanes() {
+  const cl = document.getElementById("chatListView");
+  const tv = document.getElementById("chatThreadView");
+  if (isDesktop()) {
+    cl.classList.remove("pane-mobile-hide");
+    tv.classList.remove("pane-mobile-hide");
+  } else if (activeChat) {
+    cl.classList.add("pane-mobile-hide");
+    tv.classList.remove("pane-mobile-hide");
+  } else {
+    cl.classList.remove("pane-mobile-hide");
+    tv.classList.add("pane-mobile-hide");
+  }
+}
+
+function showToast(msg) {
+  const t = document.getElementById("toast");
+  t.textContent = msg;
+  t.classList.remove("hide");
+  t.classList.add("show");
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => {
+    t.classList.remove("show");
+    t.classList.add("hide");
+  }, 2100);
+}
+
+function scopeParams() {
+  const params = new URLSearchParams();
+  if (IS_ADMIN) {
+    const scopeEl = document.getElementById("scopeSelect");
+    const ownerEl = document.getElementById("ownerSelect");
+    if (scopeEl) {
+      params.set("scope", scopeEl.value);
+      if (ownerEl) {
+        ownerEl.style.display = scopeEl.value === "all" ? "inline-block" : "none";
+        if (scopeEl.value === "all" && ownerEl.value) params.set("owner_id", ownerEl.value);
+      }
+    }
+  }
+  return params;
+}
+
+function renderMediaBlock(m) {
+  if (!m.has_media || !m.media_url) return "";
+  const viewUrl = esc(withToken(m.media_url));
+  const dlUrl = esc(withToken(m.media_url, "download=1"));
+  if (m.media_type === "photo" || m.media_type === "sticker") {
+    return `
+      <div class="media-box">
+        <img src="${viewUrl}" data-lightbox="${viewUrl}" data-dl="${dlUrl}" loading="lazy" alt="" />
+        <div class="media-actions"><a class="dl-btn" href="${dlUrl}" download>Скачать</a></div>
+      </div>`;
+  }
+  if (m.media_type === "video" || m.media_type === "animation") {
+    return `
+      <div class="media-box">
+        <video controls preload="metadata" src="${viewUrl}"></video>
+        <div class="media-actions"><a class="dl-btn" href="${dlUrl}" download>Скачать</a></div>
+      </div>`;
+  }
+  if (m.media_type === "video_note") {
+    return `
+      <div class="media-box">
+        <video class="circle" controls preload="metadata" src="${viewUrl}"></video>
+        <div class="media-actions"><a class="dl-btn" href="${dlUrl}" download>Скачать</a></div>
+      </div>`;
+  }
+  if (m.media_type === "voice" || m.media_type === "audio") {
+    return `
+      <div class="media-box">
+        <audio controls preload="metadata" src="${viewUrl}"></audio>
+        <div class="media-actions"><a class="dl-btn" href="${dlUrl}" download>Скачать</a></div>
+      </div>`;
+  }
+  return `
+    <div class="media-box">
+      <div class="media-actions"><a class="dl-btn" href="${dlUrl}" download>Скачать файл</a></div>
+    </div>`;
+}
+
+function updateDelBadges(delCount) {
+  const val = Number(delCount || 0);
+  const txt = val > 999 ? "999+" : String(val);
+  const hb = document.getElementById("hdrDelBadge");
+  const mb = document.getElementById("mobDelBadge");
+  if (hb) { hb.textContent = txt; hb.style.display = val > 0 ? "inline-block" : "none"; }
+  if (mb) { mb.textContent = txt; mb.style.display = val > 0 ? "inline-block" : "none"; }
+}
+
+async function loadChats(force = false) {
+  const q = document.getElementById("searchInput").value.trim();
+  const clearBtn = document.getElementById("clearSearchBtn");
+  if (clearBtn) clearBtn.style.display = q ? "inline-block" : "none";
+
+  const params = scopeParams();
+  if (q) params.set("q", q);
+
+  const res = await fetch("/api/chats?" + params.toString(), { headers: authHeaders() });
+  if (res.status === 401) { location.href = "/"; return; }
+  const data = await res.json();
+
+  const sig = JSON.stringify({ c: data.chats, s: data.summary });
+  if (!force && sig === lastChatsHash) return;
+  lastChatsHash = sig;
+
+  allChats = data.chats || [];
+  summaryData = data.summary || summaryData;
+
+  document.getElementById("statTotal").textContent = (summaryData.total_messages || 0).toLocaleString("ru-RU");
+  document.getElementById("statDel").textContent = (summaryData.deleted_count || 0).toLocaleString("ru-RU");
+  document.getElementById("statEd").textContent = (summaryData.edited_count || 0).toLocaleString("ru-RU");
+  document.getElementById("statTtl").textContent = (summaryData.ttl_count || 0).toLocaleString("ru-RU");
+  updateDelBadges(summaryData.deleted_count || 0);
+
+  if (IS_ADMIN && data.owners) {
+    const ownerSel = document.getElementById("ownerSelect");
+    if (ownerSel) {
+      const prev = ownerSel.value;
+      ownerSel.innerHTML = '<option value="">Все владельцы</option>' +
+        data.owners.map(o => `<option value="${o.user_id}">Владелец ${o.user_id} (${o.chats_count} ч.)</option>`).join("");
+      ownerSel.value = prev;
+    }
+  }
+  renderChats();
+  renderSummary();
+}
+
+function renderChats() {
+  const list = document.getElementById("chatList");
+  const filtered = allChats.filter(c => {
+    if (chatFilter === "deleted") return c.deleted_count > 0;
+    if (chatFilter === "edited") return c.edited_count > 0;
+    if (chatFilter === "ttl") return (c.ttl_count || 0) > 0;
+    return true;
+  });
+
+  if (!filtered.length) {
+    list.innerHTML = '<div class="empty">Подходящих диалогов не найдено</div>';
+    return;
+  }
+
+  const scopeAll = IS_ADMIN && document.getElementById("scopeSelect") && document.getElementById("scopeSelect").value === "all";
+  list.innerHTML = filtered.map(c => {
+    const isSel = activeChat && activeChat.connection_id === c.connection_id && activeChat.chat_id === c.chat_id && isDesktop();
+    const init = esc((c.chat_title || "?").slice(0, 2).toUpperCase());
+    return `
+      <div class="chat-card ${isSel ? "selected" : ""}"
+           data-select-conn="${esc(c.connection_id)}" data-select-chat="${c.chat_id}">
+        <div class="avatar">${init}</div>
+        <div class="chat-meta">
+          <div class="chat-top">
+            <span class="chat-name">${esc(c.chat_title)}</span>
+            <span class="chat-time">${fmtShort(c.last_date)}</span>
+          </div>
+          <div class="chat-prev">${esc(c.last_preview)}</div>
+          <div class="badges">
+            ${c.deleted_count ? `<span class="tag tag-del">Удалено: ${c.deleted_count}</span>` : ""}
+            ${c.edited_count ? `<span class="tag tag-ed">Правок: ${c.edited_count}</span>` : ""}
+            ${c.ttl_count ? `<span class="tag tag-ttl">Однораз.: ${c.ttl_count}</span>` : ""}
+            <span class="tag tag-cnt">${c.total_count}</span>
+            ${scopeAll ? `<span class="tag tag-cnt">ID ${c.owner_user_id}</span>` : ""}
+          </div>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+function setMsgFilter(mf, reload = true) {
+  msgFilter = mf;
+  document.querySelectorAll(".mf-btn").forEach(b => b.classList.toggle("active", b.dataset.mf === mf));
+  const qDelBtn = document.getElementById("quickOnlyDelBtn");
+  if (qDelBtn) qDelBtn.classList.toggle("active", mf === "deleted");
+  if (reload && activeChat) {
+    lastMsgsHash = "";
+    loadMessages(true);
+  }
+}
+
+function selectChat(connId, chatId, focusMsgId = null) {
+  const meta = allChats.find(c => c.connection_id === connId && c.chat_id === chatId);
+  activeChat = {
+    connection_id: connId,
+    chat_id: chatId,
+    chat_title: meta ? meta.chat_title : `Чат ${chatId}`,
+  };
+  pendingFocusMsgId = focusMsgId ? Number(focusMsgId) : null;
+
+  document.getElementById("activeChatTitle").textContent = activeChat.chat_title;
+  document.getElementById("activeChatSub").textContent = meta
+    ? `${meta.deleted_count} удалено · ${meta.edited_count} правок · ${meta.ttl_count || 0} одноразовых`
+    : "История переписки";
+  document.getElementById("exportBtns").style.display = "flex";
+
+  if (focusMsgId !== null) {
+    document.getElementById("msgSearchInput").value = "";
+    document.getElementById("dateFilterSelect").value = "all";
+    setMsgFilter("all", false);
+  }
+
+  if (currentTab !== "chats") {
+    switchTab("chats", false);
+  }
+  syncMobileChatPanes();
+  syncBackButton();
+  renderChats();
+  lastMsgsHash = "";
+  loadMessages(focusMsgId === null);
+}
+
+function goBackToList() {
+  activeChat = null;
+  pendingFocusMsgId = null;
+  document.getElementById("exportBtns").style.display = "none";
+  document.getElementById("activeChatTitle").textContent = "Выберите диалог";
+  document.getElementById("activeChatSub").textContent = "Нажмите на чат слева или откройте ленту удалённых сообщений";
+  document.getElementById("messages").innerHTML = `
+    <div class="empty">
+      Выберите диалог из списка слева или перейдите во вкладку <b>Удалённые</b>, чтобы сразу просмотреть все удалённые и изменённые сообщения.
+      <div class="empty-actions">
+        <button class="btn-flat btn-danger-soft" onclick="openEventsKind('deleted')">Открыть удалённые</button>
+      </div>
+    </div>`;
+  syncMobileChatPanes();
+  syncBackButton();
+  renderChats();
+}
+
+async function loadMessages(scrollBottom = false) {
+  if (!activeChat) return;
+  const url = `/api/chats/${encodeURIComponent(activeChat.connection_id)}/${activeChat.chat_id}/messages?filter=${msgFilter}`;
+  const res = await fetch(url, { headers: authHeaders() });
+  if (res.status === 401) { location.href = "/"; return; }
+  if (!res.ok) return;
+  const data = await res.json();
+  const msgs = data.messages || [];
+  const sig = JSON.stringify(msgs);
+  if (!scrollBottom && !pendingFocusMsgId && sig === lastMsgsHash) return;
+  lastMsgsHash = sig;
+  rawMessages = msgs;
+  renderMessages(scrollBottom);
+}
+
+function passesDateFilter(ts, mode) {
+  if (mode === "all") return true;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const k = dayKey(ts);
+  if (mode === "today") return k === dayKey(nowSec);
+  if (mode === "yesterday") return k === dayKey(nowSec - 86400);
+  if (mode === "7d") return ts >= nowSec - 7 * 86400;
+  if (mode === "30d") return ts >= nowSec - 30 * 86400;
+  return true;
+}
+
+function toggleAccordion(btn) {
+  btn.closest(".accordion").classList.toggle("open");
+}
+
+function registerCopyText(key, text) {
+  if (!text) return "";
+  copyStore.set(key, text);
+  return `<button type="button" class="copy-mini" data-copy-key="${esc(key)}">Копировать</button>`;
+}
+
+function renderMessages(scrollBottom = false) {
+  const box = document.getElementById("messages");
+  const q = document.getElementById("msgSearchInput").value.trim().toLowerCase();
+  const df = document.getElementById("dateFilterSelect").value;
+
+  const filtered = rawMessages.filter(m => {
+    if (!passesDateFilter(m.message_date, df)) return false;
+    if (q) {
+      const hitText = (m.text || "").toLowerCase().includes(q) || (m.sender_name || "").toLowerCase().includes(q);
+      const hitEdits = (m.edits || []).some(e => (e.old_text || "").toLowerCase().includes(q));
+      if (!hitText && !hitEdits) return false;
+    }
+    return true;
+  });
+
+  if (!filtered.length) {
+    box.innerHTML = '<div class="empty">По выбранным фильтрам сообщений нет.</div>';
+    return;
+  }
+
+  let prevDay = "";
+  const chunks = [];
+  filtered.forEach(m => {
+    const dk = dayKey(m.message_date);
+    if (dk !== prevDay) {
+      prevDay = dk;
+      chunks.push(`<div class="day-sep"><span>${esc(dayLabel(m.message_date))}</span></div>`);
+    }
+
+    const side = m.is_outgoing ? "out" : "in";
+    const statusCls = m.deleted ? "is-deleted" : (m.edit_count ? "is-edited" : (m.has_protected_content ? "is-ttl" : ""));
+    const sender = m.is_outgoing ? "Вы" : (m.sender_name || "Собеседник");
+    const copyKey = `m:${m.connection_id}:${m.chat_id}:${m.message_id}`;
+    const copyBtn = m.text ? registerCopyText(copyKey, m.text) : "";
+
+    let editsHtml = "";
+    if (m.edits && m.edits.length) {
+      const autoOpen = msgFilter === "edited" ? " open" : "";
+      const rows = m.edits.map((e, i) => `
+        <div><b>Было #${i + 1} (${fmtTime(e.edited_at)}):</b> ${esc(e.old_text || "[без текста]")}</div>
+      `).join("");
+      editsHtml = `
+        <div class="accordion${autoOpen}">
+          <button type="button" class="acc-btn" onclick="toggleAccordion(this)">
+            <span>История правок (${m.edits.length})</span>
+            <span class="acc-chev">▶</span>
+          </button>
+          <div class="acc-body">
+            <div class="acc-list">
+              ${rows}
+              <div style="color:var(--ed-fg);"><b>Стало:</b> ${esc(m.text || "[без текста]")}</div>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    chunks.push(`
+      <div id="msg-${m.message_id}" class="msg-wrap ${side}">
+        <div class="bubble ${statusCls}">
+          <div class="msg-top">
+            <span class="sender">${esc(sender)}</span>
+            ${m.deleted ? '<span class="tag tag-del">УДАЛЕНО</span>' : ""}
+            ${m.edit_count ? '<span class="tag tag-ed">ИЗМЕНЕНО</span>' : ""}
+            ${m.has_protected_content ? '<span class="tag tag-ttl">ОДНОРАЗОВОЕ</span>' : ""}
+            ${copyBtn}
+          </div>
+          ${renderMediaBlock(m)}
+          ${m.text ? `<div class="msg-text">${esc(m.text)}</div>` : ""}
+          ${editsHtml}
+          <div class="msg-time">${fmtTime(m.message_date)}</div>
+        </div>
+      </div>
+    `);
+  });
+
+  box.innerHTML = chunks.join("");
+
+  if (pendingFocusMsgId !== null) {
+    const targetEl = document.getElementById(`msg-${pendingFocusMsgId}`);
+    pendingFocusMsgId = null;
+    if (targetEl) {
+      targetEl.scrollIntoView({ block: "center", behavior: "auto" });
+      targetEl.classList.add("msg-focus");
+      setTimeout(() => targetEl.classList.remove("msg-focus"), 2200);
+      return;
+    }
+  }
+  if (scrollBottom) box.scrollTop = box.scrollHeight;
+}
+
+async function loadEventsFeed(force = false) {
+  const params = scopeParams();
+  params.set("kind", eventsKind);
+  const q = document.getElementById("eventsSearchInput").value.trim();
+  if (q) params.set("q", q);
+
+  const res = await fetch("/api/events-feed?" + params.toString(), { headers: authHeaders() });
+  if (res.status === 401) { location.href = "/"; return; }
+  if (!res.ok) return;
+  const data = await res.json();
+  const items = data.items || [];
+  const sig = JSON.stringify({ k: eventsKind, q, items });
+  if (!force && sig === lastEventsHash) return;
+  lastEventsHash = sig;
+  eventsItems = items;
+  renderEventsFeed();
+}
+
+function renderEventsFeed() {
+  const box = document.getElementById("eventsFeed");
+  if (!eventsItems.length) {
+    const emptyMsg = {
+      deleted: "Удалённых сообщений пока не зафиксировано.",
+      edited: "Изменённых сообщений пока не зафиксировано.",
+      ttl: "Одноразовых сообщений пока не зафиксировано.",
+      all: "Перехваченных событий пока нет.",
+    }[eventsKind] || "Событий пока нет.";
+    box.innerHTML = `<div class="empty">${emptyMsg}</div>`;
+    return;
+  }
+
+  box.innerHTML = eventsItems.map(item => {
+    const statusCls = item.deleted ? "is-deleted" : (item.edit_count ? "is-edited" : (item.has_protected_content ? "is-ttl" : ""));
+    const sender = item.is_outgoing ? "Вы" : (item.sender_name || "Собеседник");
+    const copyKey = `ev:${item.connection_id}:${item.chat_id}:${item.message_id}`;
+    const copyBtn = item.text ? registerCopyText(copyKey, item.text) : "";
+
+    let diffHtml = "";
+    if (item.edits && item.edits.length) {
+      const oldLines = item.edits.map((e, i) => `
+        <div><b>Было #${i + 1} (${fmtShort(e.edited_at)}):</b> ${esc(e.old_text || "[без текста]")}</div>
+      `).join("");
+      diffHtml = `
+        <div class="ev-diff">
+          ${oldLines}
+          <div style="color:var(--ed-fg);"><b>Стало:</b> ${esc(item.text || "[без текста]")}</div>
+        </div>`;
+    }
+
+    return `
+      <div class="ev-card ${statusCls}">
+        <div class="ev-head">
+          <div class="ev-who">
+            <span class="ev-chat">${esc(item.chat_title)}</span>
+            <span class="ev-sender">· ${esc(sender)}</span>
+            ${item.deleted ? '<span class="tag tag-del">УДАЛЕНО</span>' : ""}
+            ${item.edit_count ? `<span class="tag tag-ed">ИЗМЕНЕНО (${item.edit_count})</span>` : ""}
+            ${item.has_protected_content ? '<span class="tag tag-ttl">ОДНОРАЗОВОЕ</span>' : ""}
+          </div>
+          <span class="ev-time">${fmtFull(item.message_date)}</span>
+        </div>
+        ${renderMediaBlock(item)}
+        ${item.text ? `<div class="msg-text">${esc(item.text)}</div>` : ""}
+        ${diffHtml}
+        <div class="ev-foot">
+          <button type="button" class="btn-flat"
+                  data-select-conn="${esc(item.connection_id)}"
+                  data-select-chat="${item.chat_id}"
+                  data-focus-msg="${item.message_id}">В диалог →</button>
+          ${copyBtn}
+        </div>
+      </div>`;
+  }).join("");
+}
+
+function openEventsKind(kind) {
+  eventsKind = kind;
+  document.querySelectorAll(".ev-btn").forEach(b => b.classList.toggle("active", b.dataset.ev === kind));
+  switchTab("events");
+}
+
+async function loadMediaFeed(force = false) {
+  const params = scopeParams();
+  const res = await fetch("/api/media-feed?" + params.toString(), { headers: authHeaders() });
+  if (res.status === 401) { location.href = "/"; return; }
+  if (!res.ok) return;
+  const data = await res.json();
+  const items = data.items || [];
+  const sig = JSON.stringify(items);
+  if (!force && sig === lastMediaHash) return;
+  lastMediaHash = sig;
+  mediaItems = items;
+  renderMediaFeed();
+}
+
+function matchesMediaKind(item) {
+  if (mediaOnlySpecial && !item.deleted && !item.has_protected_content) return false;
+  if (mediaKind === "all") return true;
+  if (mediaKind === "photo") return item.media_type === "photo" || item.media_type === "sticker";
+  if (mediaKind === "video") return item.media_type === "video" || item.media_type === "video_note" || item.media_type === "animation";
+  if (mediaKind === "audio") return item.media_type === "voice" || item.media_type === "audio";
+  if (mediaKind === "doc") return !["photo", "sticker", "video", "video_note", "animation", "voice", "audio"].includes(item.media_type);
+  return true;
+}
+
+function renderMediaFeed() {
+  const grid = document.getElementById("mediaGrid");
+  const filtered = mediaItems.filter(matchesMediaKind);
+  if (!filtered.length) {
+    grid.innerHTML = '<div class="empty" style="grid-column:1/-1;">Сохранённых медиафайлов по этому фильтру нет.</div>';
+    return;
+  }
+  grid.innerHTML = filtered.map(item => {
+    const viewUrl = esc(withToken(item.media_url));
+    const dlUrl = esc(withToken(item.media_url, "download=1"));
+    let preview = `<div class="media-thumb" style="display:grid;place-items:center;font-size:12px;color:var(--muted);">Файл (${esc(item.media_type)})</div>`;
+    if (item.media_type === "photo" || item.media_type === "sticker") {
+      preview = `<img class="media-thumb" src="${viewUrl}" data-lightbox="${viewUrl}" data-dl="${dlUrl}" loading="lazy" alt="" />`;
+    } else if (item.media_type === "video" || item.media_type === "video_note" || item.media_type === "animation") {
+      preview = `<video class="media-thumb" muted preload="metadata" src="${viewUrl}"></video>`;
+    } else if (item.media_type === "voice" || item.media_type === "audio") {
+      preview = `<div class="media-thumb" style="display:flex;flex-direction:column;justify-content:center;padding:8px;gap:6px;"><span style="font-size:11px;color:var(--muted);text-align:center;">Аудио / Голос</span><audio controls preload="metadata" src="${viewUrl}" style="width:100%;"></audio></div>`;
+    }
+    return `
+      <div class="media-tile">
+        ${preview}
+        <div style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(item.chat_title)}</div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;font-size:10.5px;color:var(--dim);">
+          <span>${fmtShort(item.message_date)}</span>
+          <span style="display:flex;gap:4px;">
+            ${item.deleted ? '<span class="tag tag-del">Удалено</span>' : ""}
+            ${item.has_protected_content ? '<span class="tag tag-ttl">TTL</span>' : ""}
+          </span>
+        </div>
+        <div style="display:flex;gap:5px;margin-top:auto;">
+          <button type="button" class="dl-btn" style="flex:1;justify-content:center;"
+                  data-select-conn="${esc(item.connection_id)}"
+                  data-select-chat="${item.chat_id}"
+                  data-focus-msg="${item.message_id}">В диалог →</button>
+          <a class="dl-btn" href="${dlUrl}" download title="Скачать">⬇</a>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+function renderSummary() {
+  const stBox = document.getElementById("storageCardBody");
+  if (stBox) {
+    stBox.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;color:var(--text);font-weight:600;">
+        <span>Режим хранения медиа</span>
+        <span class="tag tag-ttl">Telegram Cloud · Без лимитов</span>
+      </div>
+      <div style="font-size:12.5px;line-height:1.5;color:var(--muted);">
+        Все фото, видео, голосовые и кружки пересылаются в ваш личный чат с ботом (облако Telegram) и не занимают диск сервера. Ограничений по ГБ и дням хранения нет.
+      </div>
+    `;
+  }
+
+  const g = document.getElementById("summaryGrid");
+  const topBox = document.getElementById("summaryTopChats");
+  g.innerHTML = `
+    <div class="sum-kpi"><strong>${(summaryData.chats_count || 0).toLocaleString("ru-RU")}</strong><span>Диалогов в архиве</span></div>
+    <div class="sum-kpi"><strong>${(summaryData.total_messages || 0).toLocaleString("ru-RU")}</strong><span>Всего сообщений</span></div>
+    <div class="sum-kpi"><strong style="color:var(--del-fg);">${(summaryData.deleted_count || 0).toLocaleString("ru-RU")}</strong><span>Удалено собеседниками</span></div>
+    <div class="sum-kpi"><strong style="color:var(--ed-fg);">${(summaryData.edited_count || 0).toLocaleString("ru-RU")}</strong><span>Изменено</span></div>
+    <div class="sum-kpi"><strong style="color:var(--ttl-fg);">${(summaryData.ttl_count || 0).toLocaleString("ru-RU")}</strong><span>Одноразовых (TTL)</span></div>
+    <div class="sum-kpi"><strong>${(summaryData.media_count || 0).toLocaleString("ru-RU")}</strong><span>Медиафайлов</span></div>
+  `;
+  const ranked = [...allChats]
+    .sort((a, b) => (b.deleted_count + b.edited_count + (b.ttl_count || 0)) - (a.deleted_count + a.edited_count + (a.ttl_count || 0)))
+    .slice(0, 8);
+  topBox.innerHTML = ranked.length ? ranked.map(c => `
+    <div class="top-chat-row" data-select-conn="${esc(c.connection_id)}" data-select-chat="${c.chat_id}">
+      <span style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(c.chat_title)}</span>
+      <span style="font-size:11px;color:var(--muted);flex-shrink:0;font-variant-numeric:tabular-nums;">
+        Удалено: ${c.deleted_count} · Правки: ${c.edited_count} · Однораз.: ${c.ttl_count || 0}
+      </span>
+    </div>
+  `).join("") : '<div style="font-size:12px;color:var(--muted);">Данных пока нет</div>';
+}
+
+async function openInBrowser() {
+  let targetUrl = location.origin + "/";
+  try {
+    const res = await fetch("/api/browser-link", { method: "POST", headers: authHeaders() });
+    if (res.ok) {
+      const d = await res.json();
+      if (d.url) targetUrl = location.origin + d.url;
+    }
+  } catch (_e) {}
+  if (tg && tg.openLink) tg.openLink(targetUrl);
+  else window.open(targetUrl, "_blank", "noopener");
+}
+
+function switchTab(tab, resetMobileThread = true) {
+  currentTab = tab;
+  document.querySelectorAll(".m-tab").forEach(el => el.classList.toggle("active", el.dataset.tab === tab));
+  document.querySelectorAll(".desktop-tab").forEach(el => el.classList.toggle("active", el.dataset.dtab === tab));
+
+  document.getElementById("eventsTabView").classList.toggle("pane-hidden", tab !== "events");
+  document.getElementById("mediaTabView").classList.toggle("pane-hidden", tab !== "media");
+  document.getElementById("summaryTabView").classList.toggle("pane-hidden", tab !== "summary");
+
+  if (tab === "chats") {
+    if (resetMobileThread && !isDesktop() && activeChat) goBackToList();
+  } else if (tab === "events") {
+    loadEventsFeed(true);
+  } else if (tab === "media") {
+    loadMediaFeed(true);
+  } else if (tab === "summary") {
+    renderSummary();
+  }
+  syncMobileChatPanes();
+  syncBackButton();
+}
+
+function setChatFilter(cf) {
+  chatFilter = cf;
+  document.querySelectorAll(".cf-btn").forEach(b => b.classList.toggle("active", b.dataset.cf === cf));
+  renderChats();
+}
+
+async function exportChat(fmt) {
+  if (!activeChat) return;
+  const exportUrl = withToken(`/api/chats/${encodeURIComponent(activeChat.connection_id)}/${activeChat.chat_id}/export?format=${fmt}`);
+  showToast(`Подготовка экспорта (.${fmt})...`);
+  try {
+    const res = await fetch(exportUrl, { headers: authHeaders() });
+    if (!res.ok) { showToast("Ошибка экспорта"); return; }
+    const blob = await res.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = `diath_chat_${activeChat.chat_id}.${fmt}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+    showToast(`Экспорт .${fmt} готов`);
+  } catch (_e) {
+    if (tg && tg.openLink) tg.openLink(location.origin + exportUrl);
+    else showToast("Ошибка скачивания");
+  }
+}
+
+function openLightbox(src, dlSrc = "") {
+  document.getElementById("lightboxImg").src = src;
+  const dlLink = document.getElementById("lightboxDl");
+  if (dlLink) dlLink.href = dlSrc || withToken(src, "download=1");
+  document.getElementById("lightbox").style.display = "flex";
+}
+
+function closeLightbox() {
+  document.getElementById("lightbox").style.display = "none";
+}
+
+async function copyText(val) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(val);
+      showToast("Текст скопирован");
+      return;
+    }
+  } catch (_e) {}
+  const ta = document.createElement("textarea");
+  ta.value = val;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand("copy");
+    showToast("Текст скопирован");
+  } catch (_e) {
+    showToast("Не удалось скопировать");
+  } finally {
+    ta.remove();
+  }
+}
+
+document.querySelectorAll(".cf-btn").forEach(btn => {
+  btn.onclick = () => setChatFilter(btn.dataset.cf);
+});
+
+document.querySelectorAll(".mf-btn").forEach(btn => {
+  btn.onclick = () => setMsgFilter(btn.dataset.mf, true);
+});
+
+document.querySelectorAll(".ev-btn").forEach(btn => {
+  btn.onclick = () => {
+    eventsKind = btn.dataset.ev;
+    document.querySelectorAll(".ev-btn").forEach(b => b.classList.toggle("active", b === btn));
+    lastEventsHash = "";
+    loadEventsFeed(true);
+  };
+});
+
+document.querySelectorAll(".med-btn").forEach(btn => {
+  btn.onclick = () => {
+    mediaKind = btn.dataset.med;
+    document.querySelectorAll(".med-btn").forEach(b => b.classList.toggle("active", b === btn));
+    renderMediaFeed();
+  };
+});
+
+document.getElementById("mediaOnlySpecialBtn").onclick = (e) => {
+  mediaOnlySpecial = !mediaOnlySpecial;
+  e.currentTarget.classList.toggle("active", mediaOnlySpecial);
+  renderMediaFeed();
+};
+
+document.getElementById("quickOnlyDelBtn").onclick = () => {
+  setMsgFilter(msgFilter === "deleted" ? "all" : "deleted", true);
+};
+
+document.getElementById("clearSearchBtn").onclick = () => {
+  document.getElementById("searchInput").value = "";
+  lastChatsHash = "";
+  loadChats(true);
+};
+
+let _searchDebounce = null;
+document.getElementById("searchInput").addEventListener("input", () => {
+  clearTimeout(_searchDebounce);
+  _searchDebounce = setTimeout(() => { lastChatsHash = ""; loadChats(true); }, 250);
+});
+
+let _evDebounce = null;
+document.getElementById("eventsSearchInput").addEventListener("input", () => {
+  clearTimeout(_evDebounce);
+  _evDebounce = setTimeout(() => { lastEventsHash = ""; loadEventsFeed(true); }, 250);
+});
+
+document.getElementById("msgSearchInput").addEventListener("input", () => renderMessages(false));
+document.getElementById("dateFilterSelect").addEventListener("change", () => renderMessages(false));
+
+document.addEventListener("click", (e) => {
+  const lbTarget = e.target.closest("[data-lightbox]");
+  if (lbTarget) {
+    openLightbox(lbTarget.dataset.lightbox, lbTarget.dataset.dl || "");
+    return;
+  }
+  const copyTarget = e.target.closest("[data-copy-key]");
+  if (copyTarget) {
+    e.stopPropagation();
+    const txt = copyStore.get(copyTarget.dataset.copyKey);
+    if (txt !== undefined) copyText(txt);
+    return;
+  }
+  const chatTarget = e.target.closest("[data-select-conn][data-select-chat]");
+  if (chatTarget) {
+    const focusAttr = chatTarget.dataset.focusMsg;
+    selectChat(chatTarget.dataset.selectConn, Number(chatTarget.dataset.selectChat), focusAttr ? Number(focusAttr) : null);
+  }
+});
+
+if (IS_ADMIN) {
+  const sEl = document.getElementById("scopeSelect");
+  const oEl = document.getElementById("ownerSelect");
+  const onScopeChange = () => {
+    lastChatsHash = "";
+    lastEventsHash = "";
+    lastMediaHash = "";
+    loadChats(true);
+    if (currentTab === "events") loadEventsFeed(true);
+    if (currentTab === "media") loadMediaFeed(true);
+  };
+  if (sEl) sEl.addEventListener("change", onScopeChange);
+  if (oEl) oEl.addEventListener("change", onScopeChange);
+}
+
+document.getElementById("liveBtn").onclick = () => {
+  liveEnabled = !liveEnabled;
+  const btn = document.getElementById("liveBtn");
+  btn.classList.toggle("off", !liveEnabled);
+  btn.querySelector(".live-lbl").textContent = liveEnabled ? "Live" : "Пауза";
+  showToast(liveEnabled ? "Автообновление включено" : "Автообновление на паузе");
+};
+
+window.addEventListener("resize", () => {
+  syncMobileChatPanes();
+  syncBackButton();
+  renderChats();
+});
+
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeLightbox();
+});
+
+syncMobileChatPanes();
+loadChats(true);
+setInterval(() => {
+  if (!liveEnabled) return;
+  loadChats(false);
+  if (activeChat && currentTab === "chats") loadMessages(false);
+  if (currentTab === "events") loadEventsFeed(false);
+}, 5000);
+"""
 
 
 def _render_app_html(
@@ -769,11 +2145,11 @@ def _render_app_html(
     logout_link = (
         ""
         if no_auth
-        else '<a href="/logout" class="glass pressable pill-btn" style="text-decoration:none;color:#d1d5db;">Выйти</a>'
+        else '<a href="/logout" class="btn-flat">Выйти</a>'
     )
     admin_controls_block = (
         f"""
-        <div class="admin-panel glass">
+        <div class="admin-panel">
           <div class="admin-label">Режим администратора</div>
           <div class="admin-row">
             <select id="scopeSelect" title="Чьи диалоги показывать">
@@ -789,6 +2165,14 @@ def _render_app_html(
         if is_admin
         else ""
     )
+    boot_json = json.dumps({"isAdmin": is_admin, "sessionToken": session_token})
+
+    ico_chat = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>'
+    ico_trash = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>'
+    ico_media = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>'
+    ico_stats = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>'
+    ico_search = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>'
+
     return f"""<!doctype html>
 <html lang="ru">
 <head>
@@ -796,446 +2180,99 @@ def _render_app_html(
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
 <title>{safe_brand} · Архив диалогов</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<style>
-  :root {{
-    --bg: #111215;
-    --border: rgba(255, 255, 255, 0.12);
-    --highlight: rgba(255, 255, 255, 0.20);
-    --text: #f3f4f6;
-    --muted: #9ca3af;
-    --dim: #6b7280;
-    --spring: cubic-bezier(0.22, 1.24, 0.36, 1);
-    --ease-ios: cubic-bezier(0.32, 0.72, 0, 1);
-  }}
-  * {{ box-sizing: border-box; -webkit-tap-highlight-color: transparent; }}
-  html {{
-    margin:0; height:100%; background:#121317 !important; background-color:#121317 !important;
-  }}
-  body {{
-    margin:0; height:100dvh; display:flex; flex-direction:column; overflow:hidden;
-    color:var(--text);
-    font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","Segoe UI",Roboto,sans-serif;
-    background-color:#121317 !important;
-    background-image:
-      radial-gradient(85% 45% at 20% 0%, rgba(255,255,255,0.085), transparent 58%),
-      radial-gradient(60% 45% at 88% 96%, rgba(156,163,175,0.075), transparent 62%);
-    background-size:130% 130%;
-    animation:ambientDrift 16s ease-in-out infinite;
-  }}
-
-  @keyframes ambientDrift {{
-    0%, 100% {{ background-position:0% 0%, 100% 100%; }}
-    50% {{ background-position:16% 12%, 82% 84%; }}
-  }}
-  @keyframes riseIn {{
-    from {{ opacity:0; transform:translateY(10px) scale(0.98); }}
-    to {{ opacity:1; transform:translateY(0) scale(1); }}
-  }}
-  @keyframes msgPopIn {{
-    from {{ opacity:0; transform:translateY(12px) scale(0.96); }}
-    to {{ opacity:1; transform:translateY(0) scale(1); }}
-  }}
-  @keyframes livePulse {{
-    0% {{ box-shadow:0 0 0 0 rgba(52, 211, 153, 0.55); }}
-    70% {{ box-shadow:0 0 0 6px rgba(52, 211, 153, 0); }}
-    100% {{ box-shadow:0 0 0 0 rgba(52, 211, 153, 0); }}
-  }}
-
-  .glass {{
-    background:linear-gradient(180deg, rgba(255,255,255,0.085), rgba(255,255,255,0.035));
-    backdrop-filter:blur(22px) saturate(160%);
-    -webkit-backdrop-filter:blur(22px) saturate(160%);
-    border:1px solid var(--border);
-    box-shadow:inset 0 1px 0 var(--highlight), 0 10px 28px rgba(0,0,0,0.34);
-    transition:transform 0.22s var(--spring), background 0.22s ease, border-color 0.22s ease;
-  }}
-  .glass-pill {{
-    background:linear-gradient(180deg, rgba(46,48,56,0.84), rgba(24,26,31,0.9));
-    backdrop-filter:blur(28px) saturate(185%);
-    -webkit-backdrop-filter:blur(28px) saturate(185%);
-    border:1px solid rgba(255,255,255,0.16);
-    box-shadow:inset 0 1px 0 rgba(255,255,255,0.24), 0 18px 42px rgba(0,0,0,0.55);
-  }}
-  .glass-lens {{
-    background:linear-gradient(180deg, rgba(255,255,255,0.22), rgba(255,255,255,0.085)) !important;
-    border-color:rgba(255,255,255,0.26) !important;
-    box-shadow:inset 0 1px 0 rgba(255,255,255,0.34), 0 6px 18px rgba(0,0,0,0.28) !important;
-    color:#ffffff !important;
-  }}
-  .pressable {{ transition:transform 0.18s var(--spring), opacity 0.2s ease, background 0.2s ease; cursor:pointer; }}
-  .pressable:active {{ transform:scale(0.96); }}
-
-  .glass-sheen {{ position:relative; overflow:hidden; }}
-  .glass-sheen::after {{
-    content:""; position:absolute; inset:0;
-    background:linear-gradient(115deg, transparent 25%, rgba(255,255,255,0.11) 50%, transparent 75%);
-    transform:translateX(-125%); transition:transform 0.65s var(--ease-ios); pointer-events:none;
-  }}
-  .glass-sheen:hover::after {{ transform:translateX(125%); }}
-
-  header {{
-    padding:10px 14px 8px; display:flex; align-items:center; justify-content:space-between; gap:10px;
-    border-bottom:1px solid rgba(255,255,255,0.09); background:rgba(255,255,255,0.02);
-    backdrop-filter:blur(16px); flex-shrink:0; z-index:10;
-  }}
-  .brand {{ display:flex; align-items:center; gap:10px; min-width:0; }}
-  .logo {{
-    width:32px; height:32px; border-radius:50%; display:grid; place-items:center;
-    font-size:11px; font-weight:700; color:#fff; flex-shrink:0;
-  }}
-  .brand-title {{ font-size:14px; font-weight:600; display:flex; align-items:center; gap:7px; color:#fff; }}
-  .brand-sub {{ font-size:11px; color:var(--muted); }}
-  .live-badge {{
-    display:inline-flex; align-items:center; gap:5px; font-size:10px; font-weight:600;
-    padding:2px 8px; border-radius:999px; background:rgba(255,255,255,0.08);
-    border:1px solid rgba(255,255,255,0.12); color:#e5e7eb; cursor:pointer;
-  }}
-  .live-badge.off {{ opacity:0.55; }}
-  .live-dot {{ width:6px; height:6px; border-radius:50%; background:#34d399; animation:livePulse 2.2s infinite; }}
-  .live-badge.off .live-dot {{ background:#6b7280; animation:none; }}
-
-  .hdr-right {{ display:flex; align-items:center; gap:6px; flex-shrink:0; }}
-  .pill-btn {{
-    border-radius:999px; padding:6px 11px; font-size:11px; font-weight:500;
-    color:#e5e7eb; display:inline-flex; align-items:center; gap:5px; border:1px solid var(--border);
-  }}
-  select, input {{ font:inherit; color:var(--text); outline:none; }}
-  select {{
-    background:rgba(30,32,38,0.86); border:1px solid var(--border); border-radius:12px;
-    padding:6px 9px; font-size:11px;
-  }}
-
-  .stats-strip-wrap {{ padding:8px 14px 4px; flex-shrink:0; z-index:9; }}
-  .stats-strip {{
-    border-radius:18px; padding:7px; display:grid; grid-template-columns:repeat(4,1fr); gap:6px; text-align:center;
-  }}
-  .stat-cell {{ border-radius:12px; padding:6px 4px; background:rgba(255,255,255,0.03); transition:background .2s; }}
-  .stat-cell:hover {{ background:rgba(255,255,255,0.07); }}
-  .stat-val {{ font-size:15px; font-weight:600; font-variant-numeric:tabular-nums; color:#fff; }}
-  .stat-lbl {{ font-size:10px; color:var(--muted); margin-top:1px; }}
-
-  .workspace {{
-    flex:1; min-height:0; position:relative; display:flex; overflow:hidden;
-  }}
-  .pane {{
-    display:flex; flex-direction:column; min-height:0; width:100%;
-    transition:transform 0.36s var(--ease-ios), opacity 0.28s ease, filter 0.28s ease;
-  }}
-
-  .desktop-tabs {{ display:none; }}
-
-  /* Desktop 2 columns & PC adaptation */
-  @media (min-width: 840px) {{
-    header {{ padding:10px 24px; }}
-    .stats-strip-wrap {{ padding:8px 24px 6px; max-width:1440px; width:100%; margin:0 auto; }}
-    .workspace {{ max-width:1440px; width:100%; margin:0 auto; border-left:1px solid rgba(255,255,255,0.06); border-right:1px solid rgba(255,255,255,0.06); }}
-    .sidebar-pane {{ width:360px; flex-shrink:0; border-right:1px solid rgba(255,255,255,0.1); }}
-    .main-pane {{ flex:1; }}
-    .back-only-mobile {{ display:none !important; }}
-    .bottom-dock {{ display:none !important; }}
-    .desktop-tabs {{
-      display:flex; align-items:center; gap:4px; padding:4px; border-radius:999px;
-      background:rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.12);
-    }}
-    .desktop-tab {{
-      border:none; background:transparent; color:#9ca3af; padding:6px 13px; border-radius:999px;
-      font-size:12px; font-weight:500; display:inline-flex; align-items:center; gap:6px; cursor:pointer;
-      transition:background 0.2s ease, color 0.2s ease;
-    }}
-    .desktop-tab:hover {{ color:#fff; }}
-    .desktop-tab.active {{
-      background:linear-gradient(180deg, rgba(255,255,255,0.22), rgba(255,255,255,0.085));
-      border:1px solid rgba(255,255,255,0.24);
-      box-shadow:inset 0 1px 0 rgba(255,255,255,0.3);
-      color:#fff;
-    }}
-    .scroll-area {{ padding-bottom:20px !important; }}
-    .media-grid {{ grid-template-columns:repeat(auto-fill, minmax(200px, 1fr)) !important; padding:16px 24px 24px !important; }}
-    .summary-scroll {{ max-width:920px; width:100%; margin:0 auto; padding:16px 24px 28px !important; }}
-    .msg-wrap {{ max-width:70% !important; }}
-    .overlay-tab-pane {{
-      position:absolute; inset:0; z-index:15; background:rgba(18,19,23,0.96);
-      backdrop-filter:blur(26px);
-    }}
-  }}
-
-  /* Mobile / Mini App iOS push/pop */
-  @media (max-width: 839px) {{
-    .pane-hidden-left {{
-      position:absolute; inset:0; transform:translateX(-22%) scale(0.96);
-      opacity:0; filter:blur(4px); pointer-events:none;
-    }}
-    .pane-hidden-right {{
-      position:absolute; inset:0; transform:translateX(100%);
-      opacity:0; pointer-events:none;
-    }}
-    .pane-visible {{
-      position:relative; transform:translateX(0) scale(1);
-      opacity:1; filter:blur(0); pointer-events:auto;
-    }}
-  }}
-  .pane-hidden {{ display:none !important; }}
-
-  .controls-pad {{ padding:8px 14px; display:flex; flex-direction:column; gap:8px; flex-shrink:0; }}
-  .search-box {{
-    border-radius:16px; padding:8px 12px; display:flex; align-items:center; gap:8px;
-  }}
-  .search-box input {{ background:transparent; border:none; width:100%; font-size:13px; color:#fff; }}
-  .search-box input::placeholder {{ color:var(--muted); }}
-  .chips-row {{ display:flex; gap:6px; overflow-x:auto; padding-bottom:2px; scrollbar-width:none; }}
-  .chips-row::-webkit-scrollbar {{ display:none; }}
-  .chip {{
-    border-radius:999px; padding:5px 11px; font-size:11px; font-weight:500;
-    color:#d1d5db; white-space:nowrap; flex-shrink:0;
-  }}
-
-  .scroll-area {{ flex:1; min-height:0; overflow-y:auto; padding:6px 14px 96px; display:flex; flex-direction:column; gap:8px; }}
-  .scroll-area > * {{ flex-shrink:0; }}
-  .scroll-area::-webkit-scrollbar {{ width:6px; }}
-  .scroll-area::-webkit-scrollbar-thumb {{ background:rgba(255,255,255,0.16); border-radius:999px; }}
-
-  .chat-card {{
-    border-radius:18px; padding:11px 12px; display:flex; align-items:center; gap:11px;
-    flex-shrink:0; min-height:66px;
-    animation:riseIn 0.36s var(--spring) both;
-    animation-delay:calc(min(var(--i, 0), 12) * 35ms);
-  }}
-  .chat-card:hover {{ background:rgba(255,255,255,0.09); }}
-  .avatar {{
-    width:42px; height:42px; border-radius:50%;
-    background:linear-gradient(135deg, #4b5563, #1f2937);
-    border:1px solid rgba(255,255,255,0.18);
-    display:grid; place-items:center; font-size:12px; font-weight:700; color:#fff; flex-shrink:0;
-  }}
-  .chat-meta {{ flex:1; min-width:0; }}
-  .chat-top {{ display:flex; justify-content:space-between; align-items:center; gap:8px; }}
-  .chat-name {{ font-size:14px; font-weight:600; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
-  .chat-time {{ font-size:11px; color:var(--muted); flex-shrink:0; }}
-  .chat-prev {{ font-size:12px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-top:2px; }}
-  .badges {{ display:flex; gap:5px; flex-wrap:wrap; margin-top:6px; }}
-  .tag {{ font-size:10px; font-weight:600; padding:2px 7px; border-radius:999px; }}
-  .tag-del {{ background:rgba(248,113,113,0.16); color:#fca5a5; border:1px solid rgba(248,113,113,0.26); }}
-  .tag-ed {{ background:rgba(251,191,36,0.15); color:#fde68a; border:1px solid rgba(251,191,36,0.25); }}
-  .tag-ttl {{ background:rgba(192,132,252,0.16); color:#e9d5ff; border:1px solid rgba(192,132,252,0.26); }}
-  .tag-cnt {{ background:rgba(255,255,255,0.07); color:#d1d5db; border:1px solid rgba(255,255,255,0.1); }}
-
-  /* Thread view */
-  .thread-hdr {{
-    padding:9px 14px; border-bottom:1px solid rgba(255,255,255,0.09);
-    background:rgba(255,255,255,0.025); backdrop-filter:blur(18px);
-    display:flex; flex-direction:column; gap:8px; flex-shrink:0;
-  }}
-  .thread-row {{ display:flex; align-items:center; justify-content:space-between; gap:8px; }}
-  .thread-left {{ display:flex; align-items:center; gap:8px; min-width:0; flex:1; }}
-  .thread-title {{ font-size:14px; font-weight:600; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
-  .thread-sub {{ font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
-  .thread-search-row {{ display:flex; gap:6px; align-items:center; }}
-  .thread-search-row .search-box {{ flex:1; padding:6px 10px; border-radius:12px; }}
-  .thread-search-row .search-box input {{ font-size:12px; }}
-
-  .day-sep {{ display:flex; justify-content:center; margin:4px 0; }}
-  .day-sep span {{ font-size:11px; color:#d1d5db; padding:3px 11px; border-radius:999px; }}
-
-  .msg-wrap {{
-    display:flex; flex-direction:column; max-width:86%;
-    animation:msgPopIn 0.32s var(--spring) both;
-    animation-delay:calc(min(var(--i, 0), 12) * 28ms);
-  }}
-  .msg-wrap.in {{ align-self:flex-start; }}
-  .msg-wrap.out {{ align-self:flex-end; }}
-  .bubble {{
-    border-radius:18px; padding:9px 12px; word-break:break-word;
-    background:linear-gradient(180deg, rgba(255,255,255,0.085), rgba(255,255,255,0.045));
-    border:1px solid rgba(255,255,255,0.11);
-    box-shadow:inset 0 1px 0 rgba(255,255,255,0.12);
-  }}
-  .msg-wrap.out .bubble {{
-    background:linear-gradient(180deg, rgba(255,255,255,0.145), rgba(255,255,255,0.08));
-    border-color:rgba(255,255,255,0.18);
-    box-shadow:inset 0 1px 0 rgba(255,255,255,0.2);
-  }}
-  .bubble.is-deleted {{
-    border-left:3px solid #f87171;
-    background:linear-gradient(180deg, rgba(248,113,113,0.13), rgba(255,255,255,0.04));
-  }}
-  .bubble.is-edited {{ border-left:3px solid #fbbf24; }}
-  .msg-top {{ display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:4px; font-size:11px; }}
-  .sender {{ font-weight:600; color:#e5e7eb; }}
-  .msg-text {{ font-size:13.5px; line-height:1.45; white-space:pre-wrap; color:#f9fafb; }}
-  .msg-time {{ font-size:10px; color:var(--muted); text-align:right; margin-top:5px; }}
-
-  /* Accordion edit history */
-  .accordion {{
-    margin-top:8px; border-radius:12px; padding:7px 9px;
-    background:rgba(0,0,0,0.26); border:1px solid rgba(255,255,255,0.1); font-size:12px;
-  }}
-  .acc-btn {{
-    width:100%; background:none; border:none; padding:0; color:#fde68a; font-size:11.5px; font-weight:600;
-    display:flex; align-items:center; justify-content:space-between; cursor:pointer; text-align:left;
-  }}
-  .acc-chev {{ transition:transform 0.28s var(--spring); font-size:10px; }}
-  .accordion.open .acc-chev {{ transform:rotate(90deg); }}
-  .acc-body {{
-    display:grid; grid-template-rows:0fr; opacity:0;
-    transition:grid-template-rows 0.28s var(--ease-ios), opacity 0.25s ease;
-  }}
-  .accordion.open .acc-body {{ grid-template-rows:1fr; opacity:1; }}
-  .acc-inner {{ overflow:hidden; }}
-  .acc-list {{ margin-top:7px; padding-top:7px; border-top:1px solid rgba(255,255,255,0.1); display:flex; flex-direction:column; gap:4px; color:#d1d5db; }}
-
-  /* Media */
-  .media-box {{ margin:5px 0; display:flex; flex-direction:column; gap:6px; }}
-  .media-box img {{ max-width:280px; max-height:300px; border-radius:12px; cursor:pointer; display:block; }}
-  .media-box video {{ max-width:280px; max-height:320px; border-radius:12px; background:#000; display:block; }}
-  .media-box video.circle {{ width:200px; height:200px; border-radius:50%; object-fit:cover; }}
-  .media-box audio {{ max-width:260px; width:100%; }}
-  .media-actions {{ display:flex; gap:6px; flex-wrap:wrap; align-items:center; }}
-  .dl-btn {{
-    display:inline-flex; align-items:center; gap:5px; padding:4px 9px; border-radius:9px;
-    font-size:11px; color:#f3f4f6; text-decoration:none; border:1px solid rgba(255,255,255,0.14);
-    background:rgba(255,255,255,0.08); cursor:pointer;
-  }}
-
-  /* Media Grid tab */
-  .media-grid {{
-    display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:10px;
-    padding:10px 14px 96px; overflow-y:auto; flex:1;
-  }}
-  .media-tile {{
-    border-radius:16px; padding:8px; display:flex; flex-direction:column; gap:6px;
-    animation:riseIn 0.35s var(--spring) both;
-    animation-delay:calc(min(var(--i, 0), 12) * 30ms);
-  }}
-  .media-thumb {{ width:100%; height:118px; border-radius:10px; object-fit:cover; background:#0b0c0e; cursor:pointer; }}
-
-  /* Summary view */
-  .summary-scroll {{ flex:1; overflow-y:auto; padding:10px 14px 96px; display:flex; flex-direction:column; gap:10px; }}
-  .sum-card {{ border-radius:18px; padding:14px; animation:riseIn 0.35s var(--spring) both; }}
-  .sum-card h3 {{ margin:0 0 10px; font-size:14px; font-weight:600; color:#fff; }}
-  .sum-grid {{ display:grid; grid-template-columns:repeat(2,1fr); gap:8px; }}
-  .sum-kpi {{ border-radius:12px; padding:10px; background:rgba(255,255,255,0.04); border:1px solid rgba(255,255,255,0.08); }}
-  .sum-kpi strong {{ display:block; font-size:18px; color:#fff; }}
-  .sum-kpi span {{ font-size:11px; color:var(--muted); }}
-  .admin-panel {{ border-radius:18px; padding:12px 14px; }}
-  .admin-label {{ font-size:12px; font-weight:600; color:#e5e7eb; margin-bottom:8px; }}
-  .admin-row {{ display:flex; gap:8px; flex-wrap:wrap; }}
-
-  /* Floating iOS Liquid Glass Bottom Tab Bar */
-  .bottom-dock {{
-    position:fixed; bottom:max(10px, env(safe-area-inset-bottom)); left:0; right:0;
-    display:flex; justify-content:center; padding:0 14px; pointer-events:none; z-index:25;
-  }}
-  .bottom-pill {{
-    pointer-events:auto; position:relative; border-radius:999px; padding:5px;
-    display:flex; align-items:center; width:100%; max-width:370px;
-  }}
-  #tabSlider {{
-    position:absolute; top:5px; bottom:5px; left:5px;
-    width:calc((100% - 10px) / 4); border-radius:999px;
-    background:linear-gradient(180deg, rgba(255,255,255,0.23), rgba(255,255,255,0.09));
-    border:1px solid rgba(255,255,255,0.26);
-    box-shadow:inset 0 1px 0 rgba(255,255,255,0.34), 0 6px 16px rgba(0,0,0,0.3);
-    transition:transform 0.38s var(--spring); pointer-events:none; z-index:0;
-  }}
-  .bottom-tab {{
-    position:relative; z-index:1; flex:1; border:none; background:transparent;
-    padding:6px 4px; border-radius:999px; color:#9ca3af;
-    display:flex; flex-direction:column; align-items:center; gap:2px; font-size:10px; font-weight:500;
-  }}
-  .bottom-tab.active {{ color:#fff; }}
-  .bottom-tab .ico {{ font-size:14px; line-height:1; }}
-
-  .empty {{ margin:auto; text-align:center; color:var(--muted); padding:32px 16px; font-size:13px; line-height:1.55; max-width:320px; }}
-  .lightbox {{
-    position:fixed; inset:0; background:rgba(0,0,0,0.88); backdrop-filter:blur(10px);
-    display:none; place-items:center; z-index:99; padding:18px;
-  }}
-  .lightbox img {{ max-width:95vw; max-height:90vh; border-radius:14px; }}
-  #toast {{
-    position:fixed; top:64px; left:50%; z-index:50; padding:8px 15px; border-radius:999px;
-    font-size:12px; color:#fff; white-space:nowrap;
-    transition:transform 0.34s var(--spring), opacity 0.24s ease;
-  }}
-  #toast.hide {{ opacity:0; transform:translate(-50%, -14px) scale(0.92); pointer-events:none; }}
-  #toast.show {{ opacity:1; transform:translate(-50%, 0) scale(1); }}
-
-  @media (prefers-reduced-motion: reduce) {{
-    *, *::before, *::after {{ animation-duration:0.01ms !important; transition-duration:0.01ms !important; }}
-  }}
-</style>
+<style>{_APP_CSS}</style>
 </head>
 <body>
 <header>
-  <div class="brand">
-    <div class="logo glass">DT</div>
-    <div style="min-width:0;">
-      <div class="brand-title">
-        <span>{safe_brand} Архив</span>
-        <button id="liveBtn" class="live-badge pressable" title="Автообновление каждые 5 секунд">
-          <span class="live-dot"></span><span>Live</span>
-        </button>
+  <div class="hdr-inner">
+    <div class="brand">
+      <div class="logo">DT</div>
+      <div style="min-width:0;">
+        <div class="brand-title">
+          <span>{safe_brand} Архив</span>
+          <button id="liveBtn" class="live-badge" title="Автообновление каждые 5 секунд">
+            <span class="live-dot"></span><span class="live-lbl">Live</span>
+          </button>
+        </div>
+        <div class="brand-sub">ID: {viewer_id}</div>
       </div>
-      <div class="brand-sub">ID: {viewer_id}</div>
     </div>
-  </div>
-  <nav class="desktop-tabs" aria-label="Навигация">
-    <button onclick="switchBottomTab('chats', 0)" data-dtab="chats" class="desktop-tab pressable active">💬 Чаты</button>
-    <button onclick="switchBottomTab('deleted', 1)" data-dtab="deleted" class="desktop-tab pressable">🗑 Удалённые</button>
-    <button onclick="switchBottomTab('media', 2)" data-dtab="media" class="desktop-tab pressable">🖼 Медиа</button>
-    <button onclick="switchBottomTab('summary', 3)" data-dtab="summary" class="desktop-tab pressable">📊 Сводка</button>
-  </nav>
-  <div class="hdr-right">
-    <button id="openPcBtn" onclick="openInBrowser()" class="glass pressable pill-btn" style="display:none;" title="Открыть панель на весь экран в браузере ПК">↗ В браузер</button>
-    {logout_link}
+
+    <nav class="desktop-tabs" aria-label="Навигация">
+      <button onclick="switchTab('chats')" data-dtab="chats" class="desktop-tab active">{ico_chat}<span>Чаты</span></button>
+      <button onclick="switchTab('events')" data-dtab="events" class="desktop-tab">{ico_trash}<span>Удалённые</span><span id="hdrDelBadge" class="nav-badge" style="display:none;">0</span></button>
+      <button onclick="switchTab('media')" data-dtab="media" class="desktop-tab">{ico_media}<span>Медиа</span></button>
+      <button onclick="switchTab('summary')" data-dtab="summary" class="desktop-tab">{ico_stats}<span>Сводка</span></button>
+    </nav>
+
+    <div class="hdr-right">
+      <button id="openPcBtn" onclick="openInBrowser()" class="btn-flat" style="display:none;" title="Открыть панель на весь экран в браузере">↗ В браузер</button>
+      {logout_link}
+    </div>
   </div>
 </header>
 
-<div class="stats-strip-wrap">
-  <div class="stats-strip glass">
-    <div class="stat-cell"><div id="statTotal" class="stat-val">0</div><div class="stat-lbl">Сообщений</div></div>
-    <div class="stat-cell"><div id="statDel" class="stat-val" style="color:#fca5a5;">0</div><div class="stat-lbl">Удалено</div></div>
-    <div class="stat-cell"><div id="statEd" class="stat-val" style="color:#fde68a;">0</div><div class="stat-lbl">Правок</div></div>
-    <div class="stat-cell"><div id="statTtl" class="stat-val" style="color:#e9d5ff;">0</div><div class="stat-lbl">Однораз.</div></div>
+<div class="kpi-wrap">
+  <div class="kpi-bar">
+    <button type="button" class="kpi-cell" onclick="switchTab('chats')" title="Открыть все чаты">
+      <span class="kpi-lbl">Сообщений</span>
+      <span id="statTotal" class="kpi-val">0</span>
+    </button>
+    <button type="button" class="kpi-cell" onclick="openEventsKind('deleted')" title="Открыть все удалённые сообщения">
+      <span class="kpi-lbl">Удалено</span>
+      <span id="statDel" class="kpi-val del">0</span>
+    </button>
+    <button type="button" class="kpi-cell" onclick="openEventsKind('edited')" title="Открыть все изменённые сообщения">
+      <span class="kpi-lbl">Правок</span>
+      <span id="statEd" class="kpi-val ed">0</span>
+    </button>
+    <button type="button" class="kpi-cell" onclick="openEventsKind('ttl')" title="Открыть одноразовые сообщения">
+      <span class="kpi-lbl">Однораз.</span>
+      <span id="statTtl" class="kpi-val ttl">0</span>
+    </button>
   </div>
 </div>
 
 <div class="workspace">
   <!-- Chat List -->
-  <aside id="chatListView" class="pane sidebar-pane pane-visible">
+  <aside id="chatListView" class="pane sidebar-pane">
     <div class="controls-pad">
-      <div class="search-box glass">
-        <span style="color:var(--muted);font-size:12px;">🔍</span>
+      <div class="search-box">
+        {ico_search}
         <input id="searchInput" type="search" placeholder="Поиск по имени или тексту..." />
+        <button id="clearSearchBtn" type="button" class="clear-btn" style="display:none;" title="Очистить">×</button>
       </div>
       <div class="chips-row">
-        <button data-cf="all" class="cf-btn glass pressable chip glass-lens">Все чаты</button>
-        <button data-cf="deleted" class="cf-btn glass pressable chip">🗑 Удалённые</button>
-        <button data-cf="edited" class="cf-btn glass pressable chip">✏️ Правки</button>
+        <button data-cf="all" class="cf-btn chip active">Все</button>
+        <button data-cf="deleted" class="cf-btn chip">Удалённые</button>
+        <button data-cf="edited" class="cf-btn chip">Правки</button>
+        <button data-cf="ttl" class="cf-btn chip">Однораз.</button>
       </div>
     </div>
     <div id="chatList" class="scroll-area"></div>
   </aside>
 
   <!-- Chat Thread -->
-  <section id="chatThreadView" class="pane main-pane pane-hidden-right">
+  <section id="chatThreadView" class="pane main-pane">
     <div class="thread-hdr">
       <div class="thread-row">
         <div class="thread-left">
-          <button id="backBtn" onclick="goBackToList()" class="back-only-mobile glass pressable pill-btn">← Назад</button>
+          <button id="backBtn" onclick="goBackToList()" class="back-only-mobile btn-flat">← Чаты</button>
           <div style="min-width:0;">
             <div id="activeChatTitle" class="thread-title">Выберите диалог</div>
-            <div id="activeChatSub" class="thread-sub">Нажмите на чат, чтобы открыть переписку</div>
+            <div id="activeChatSub" class="thread-sub">Нажмите на чат слева или откройте ленту удалённых сообщений</div>
           </div>
         </div>
-        <div id="exportBtns" style="display:none;gap:5px;flex-shrink:0;">
-          <button onclick="exportChat('txt')" class="glass pressable pill-btn">TXT</button>
-          <button onclick="exportChat('html')" class="glass pressable pill-btn">HTML</button>
+        <div id="exportBtns" class="thread-actions" style="display:none;">
+          <button id="quickOnlyDelBtn" type="button" class="btn-flat btn-danger-soft" title="Показать только удалённые в этом чате">Удалённые</button>
+          <button type="button" onclick="exportChat('txt')" class="btn-flat">TXT</button>
+          <button type="button" onclick="exportChat('html')" class="btn-flat">HTML</button>
         </div>
       </div>
 
       <div class="thread-search-row">
-        <div class="search-box glass">
-          <span style="color:var(--muted);font-size:11px;">🔎</span>
+        <div class="search-box">
+          {ico_search}
           <input id="msgSearchInput" type="search" placeholder="Поиск внутри диалога..." />
         </div>
         <select id="dateFilterSelect" title="Фильтр по дате">
@@ -1247,674 +2284,111 @@ def _render_app_html(
         </select>
       </div>
 
-      <div class="chips-row msg-filters">
-        <button data-mf="all" class="mf-btn glass pressable chip glass-lens">Все</button>
-        <button data-mf="deleted" class="mf-btn glass pressable chip">🗑 Удалённые</button>
-        <button data-mf="edited" class="mf-btn glass pressable chip">✏️ Изменённые</button>
-        <button data-mf="ttl" class="mf-btn glass pressable chip">🔥 Одноразовые</button>
-        <button data-mf="media" class="mf-btn glass pressable chip">🎥 Медиа</button>
+      <div class="chips-row">
+        <button data-mf="all" class="mf-btn chip active">Все</button>
+        <button data-mf="deleted" class="mf-btn chip">Удалённые</button>
+        <button data-mf="edited" class="mf-btn chip">Изменённые</button>
+        <button data-mf="ttl" class="mf-btn chip">Одноразовые</button>
+        <button data-mf="media" class="mf-btn chip">Медиа</button>
       </div>
     </div>
 
     <div id="messages" class="scroll-area">
-      <div class="empty">Выберите диалог, чтобы посмотреть переписку, удалённые сообщения, историю правок и медиафайлы.</div>
+      <div class="empty">
+        Выберите диалог из списка слева или перейдите во вкладку <b>Удалённые</b>, чтобы сразу просмотреть все удалённые и изменённые сообщения.
+        <div class="empty-actions">
+          <button class="btn-flat btn-danger-soft" onclick="openEventsKind('deleted')">Открыть удалённые</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Cross-chat Deleted & Intercepted Events Feed -->
+  <section id="eventsTabView" class="pane overlay-pane pane-hidden">
+    <div class="subbar">
+      <div class="chips-row">
+        <button data-ev="deleted" class="ev-btn chip active">Удалённые</button>
+        <button data-ev="edited" class="ev-btn chip">Изменённые</button>
+        <button data-ev="ttl" class="ev-btn chip">Одноразовые</button>
+        <button data-ev="all" class="ev-btn chip">Все перехваты</button>
+      </div>
+      <div class="subbar-right">
+        <div class="search-box">
+          {ico_search}
+          <input id="eventsSearchInput" type="search" placeholder="Поиск по перехватам..." />
+        </div>
+        <button type="button" class="btn-flat" onclick="lastEventsHash='';loadEventsFeed(true)">Обновить</button>
+      </div>
+    </div>
+    <div class="ev-scroll">
+      <div id="eventsFeed" class="ev-list"></div>
     </div>
   </section>
 
   <!-- Cross-chat Media Tab -->
-  <section id="mediaTabView" class="pane overlay-tab-pane pane-hidden">
+  <section id="mediaTabView" class="pane overlay-pane pane-hidden">
+    <div class="subbar">
+      <div class="chips-row">
+        <button data-med="all" class="med-btn chip active">Все</button>
+        <button data-med="photo" class="med-btn chip">Фото</button>
+        <button data-med="video" class="med-btn chip">Видео и кружки</button>
+        <button data-med="audio" class="med-btn chip">Аудио / Голос</button>
+        <button data-med="doc" class="med-btn chip">Файлы</button>
+      </div>
+      <button id="mediaOnlySpecialBtn" type="button" class="chip">Только удалённые / TTL</button>
+    </div>
     <div id="mediaGrid" class="media-grid"></div>
   </section>
 
   <!-- Summary & Admin Tab -->
-  <section id="summaryTabView" class="pane overlay-tab-pane pane-hidden">
+  <section id="summaryTabView" class="pane overlay-pane pane-hidden">
     <div class="summary-scroll">
       {admin_controls_block}
-      <div class="sum-card glass">
-        <h3>☁️ Облачное хранение</h3>
+      <div class="sum-card">
+        <h3>Облачное хранение</h3>
         <div id="storageCardBody" style="display:flex;flex-direction:column;gap:8px;font-size:12px;color:var(--muted);"></div>
       </div>
-      <div class="sum-card glass">
-        <h3>📊 Общая сводка архива</h3>
+      <div class="sum-card">
+        <h3>Общая сводка архива</h3>
         <div id="summaryGrid" class="sum-grid"></div>
       </div>
-      <div class="sum-card glass">
-        <h3>🔥 Активные диалоги по событиям</h3>
-        <div id="summaryTopChats" style="display:flex;flex-direction:column;gap:8px;"></div>
+      <div class="sum-card">
+        <h3>Диалоги с наибольшим числом перехватов</h3>
+        <div id="summaryTopChats" style="display:flex;flex-direction:column;gap:7px;"></div>
       </div>
     </div>
   </section>
 </div>
 
-<!-- Floating iOS Liquid Glass Bottom Tab Bar -->
-<div class="bottom-dock">
-  <nav class="bottom-pill glass-pill">
-    <div id="tabSlider"></div>
-    <button onclick="switchBottomTab('chats', 0)" id="tab-chats" class="bottom-tab pressable active">
-      <span class="ico">💬</span><span>Чаты</span>
-    </button>
-    <button onclick="switchBottomTab('deleted', 1)" id="tab-deleted" class="bottom-tab pressable">
-      <span class="ico">🗑</span><span>Удалённые</span>
-    </button>
-    <button onclick="switchBottomTab('media', 2)" id="tab-media" class="bottom-tab pressable">
-      <span class="ico">🖼</span><span>Медиа</span>
-    </button>
-    <button onclick="switchBottomTab('summary', 3)" id="tab-summary" class="bottom-tab pressable">
-      <span class="ico">📊</span><span>Сводка</span>
-    </button>
-  </nav>
-</div>
+<!-- Flat Docked Mobile Navigation -->
+<nav class="mobile-nav" aria-label="Мобильная навигация">
+  <button type="button" onclick="switchTab('chats')" data-tab="chats" class="m-tab active">
+    {ico_chat}<span>Чаты</span>
+  </button>
+  <button type="button" onclick="switchTab('events')" data-tab="events" class="m-tab">
+    {ico_trash}<span>Удалённые</span>
+    <span id="mobDelBadge" class="m-badge" style="display:none;">0</span>
+  </button>
+  <button type="button" onclick="switchTab('media')" data-tab="media" class="m-tab">
+    {ico_media}<span>Медиа</span>
+  </button>
+  <button type="button" onclick="switchTab('summary')" data-tab="summary" class="m-tab">
+    {ico_stats}<span>Сводка</span>
+  </button>
+</nav>
 
-<div id="toast" class="glass-pill hide"></div>
-<div id="lightbox" class="lightbox" onclick="this.style.display='none'">
+<div id="toast" class="hide"></div>
+<div id="lightbox" class="lightbox" onclick="if(event.target===this)closeLightbox()">
+  <div class="lightbox-top">
+    <a id="lightboxDl" class="btn-flat" href="#" download>⬇ Скачать</a>
+    <button type="button" class="btn-flat" onclick="closeLightbox()">Закрыть (Esc)</button>
+  </div>
   <img id="lightboxImg" src="" alt="" />
 </div>
 
 <script>
-const IS_ADMIN = {"true" if is_admin else "false"};
-const SESSION_TOKEN = {json.dumps(session_token)};
-const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
-if (tg) {{
-  tg.ready();
-  tg.expand();
-  try {{
-    if (tg.setHeaderColor) tg.setHeaderColor("#16171c");
-    if (tg.setBackgroundColor) tg.setBackgroundColor("#121317");
-  }} catch (_e) {{}}
-  const pcBtn = document.getElementById("openPcBtn");
-  if (pcBtn && SESSION_TOKEN) pcBtn.style.display = "inline-flex";
-  if (tg.BackButton) {{
-    tg.BackButton.onClick(() => {{
-      if (currentBottomTab === "media" || currentBottomTab === "summary") {{
-        switchBottomTab("chats", 0);
-      }} else if (activeChat) {{
-        goBackToList();
-      }}
-    }});
-  }}
-}}
-if (location.search.includes("t=")) {{
-  history.replaceState({{}}, "", "/");
-}}
-
-let allChats = [];
-let summaryData = {{ chats_count: 0, total_messages: 0, deleted_count: 0, edited_count: 0, ttl_count: 0, media_count: 0 }};
-let storageData = null;
-let rawMessages = [];
-let chatFilter = "all";
-let msgFilter = "all";
-let activeChat = null;
-let currentBottomTab = "chats";
-let liveEnabled = true;
-let lastChatsHash = "";
-let lastMsgsHash = "";
-let prevStats = {{ total: 0, del: 0, ed: 0, ttl: 0 }};
-
-function isDesktop() {{ return window.innerWidth >= 840; }}
-function authHeaders() {{
-  const h = {{ "X-DiaTh-Requested-With": "1" }};
-  if (SESSION_TOKEN) h["X-DiaTh-Token"] = SESSION_TOKEN;
-  return h;
-}}
-function withToken(url, extra = "") {{
-  let out = url;
-  if (extra) {{
-    out += (out.includes("?") ? "&" : "?") + extra;
-  }}
-  return out;
-}}
-function esc(s) {{
-  return String(s ?? "").replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
-}}
-function fmtTime(ts) {{
-  if (!ts) return "";
-  return new Date(ts * 1000).toLocaleTimeString("ru-RU", {{ hour:"2-digit", minute:"2-digit" }});
-}}
-function fmtShort(ts) {{
-  if (!ts) return "";
-  return new Date(ts * 1000).toLocaleString("ru-RU", {{ day:"2-digit", month:"2-digit", hour:"2-digit", minute:"2-digit" }});
-}}
-function dayKey(ts) {{
-  const d = new Date(ts * 1000);
-  return `${{d.getFullYear()}}-${{String(d.getMonth()+1).padStart(2,"0")}}-${{String(d.getDate()).padStart(2,"0")}}`;
-}}
-function dayLabel(ts) {{
-  const k = dayKey(ts);
-  const now = new Date();
-  const todayK = dayKey(Math.floor(now.getTime()/1000));
-  const yestK = dayKey(Math.floor(now.getTime()/1000) - 86400);
-  if (k === todayK) return "Сегодня";
-  if (k === yestK) return "Вчера";
-  return new Date(ts * 1000).toLocaleDateString("ru-RU", {{ day:"numeric", month:"long", year:"numeric" }});
-}}
-
-function animateStat(id, fromVal, toVal) {{
-  const el = document.getElementById(id);
-  if (fromVal === toVal) {{ el.textContent = toVal.toLocaleString("ru-RU"); return; }}
-  const start = performance.now();
-  const dur = 500;
-  function step(now) {{
-    const p = Math.min(1, (now - start) / dur);
-    const e = 1 - Math.pow(1 - p, 3);
-    el.textContent = Math.round(fromVal + (toVal - fromVal) * e).toLocaleString("ru-RU");
-    if (p < 1) requestAnimationFrame(step);
-  }}
-  requestAnimationFrame(step);
-}}
-
-function syncBackButton() {{
-  if (!tg || !tg.BackButton) return;
-  const needBack = currentBottomTab === "media" || currentBottomTab === "summary" || (!isDesktop() && activeChat !== null);
-  if (needBack) tg.BackButton.show();
-  else tg.BackButton.hide();
-}}
-
-function showToast(msg) {{
-  const t = document.getElementById("toast");
-  t.textContent = msg;
-  t.classList.remove("hide");
-  t.classList.add("show");
-  clearTimeout(window._toastTimer);
-  window._toastTimer = setTimeout(() => {{
-    t.classList.remove("show");
-    t.classList.add("hide");
-  }}, 2200);
-}}
-
-function scopeParams() {{
-  const params = new URLSearchParams();
-  if (IS_ADMIN) {{
-    const scopeEl = document.getElementById("scopeSelect");
-    const ownerEl = document.getElementById("ownerSelect");
-    if (scopeEl) {{
-      params.set("scope", scopeEl.value);
-      if (ownerEl) {{
-        ownerEl.style.display = scopeEl.value === "all" ? "inline-block" : "none";
-        if (scopeEl.value === "all" && ownerEl.value) params.set("owner_id", ownerEl.value);
-      }}
-    }}
-  }}
-  return params;
-}}
-
-async function loadChats(force = false) {{
-  const q = document.getElementById("searchInput").value.trim();
-  const params = scopeParams();
-  if (q) params.set("q", q);
-
-  const res = await fetch("/api/chats?" + params.toString(), {{ headers: authHeaders() }});
-  if (res.status === 401) {{ location.href = "/"; return; }}
-  const data = await res.json();
-
-  const sig = JSON.stringify({{ c: data.chats, s: data.summary, st: data.storage }});
-  if (!force && sig === lastChatsHash) return;
-  lastChatsHash = sig;
-
-  allChats = data.chats || [];
-  summaryData = data.summary || summaryData;
-  storageData = data.storage || storageData;
-
-  animateStat("statTotal", prevStats.total, summaryData.total_messages || 0);
-  animateStat("statDel", prevStats.del, summaryData.deleted_count || 0);
-  animateStat("statEd", prevStats.ed, summaryData.edited_count || 0);
-  animateStat("statTtl", prevStats.ttl, summaryData.ttl_count || 0);
-  prevStats = {{
-    total: summaryData.total_messages || 0,
-    del: summaryData.deleted_count || 0,
-    ed: summaryData.edited_count || 0,
-    ttl: summaryData.ttl_count || 0,
-  }};
-
-  if (IS_ADMIN && data.owners) {{
-    const ownerSel = document.getElementById("ownerSelect");
-    if (ownerSel) {{
-      const prev = ownerSel.value;
-      ownerSel.innerHTML = '<option value="">Все владельцы</option>' +
-        data.owners.map(o => `<option value="${{o.user_id}}">Владелец ${{o.user_id}} (${{o.chats_count}} ч.)</option>`).join("");
-      ownerSel.value = prev;
-    }}
-  }}
-  renderChats();
-  renderSummary();
-}}
-
-function renderChats() {{
-  const list = document.getElementById("chatList");
-  const filtered = allChats.filter(c => {{
-    if (chatFilter === "deleted") return c.deleted_count > 0;
-    if (chatFilter === "edited") return c.edited_count > 0;
-    return true;
-  }});
-
-  if (!filtered.length) {{
-    list.innerHTML = '<div class="empty">Диалогов пока нет</div>';
-    return;
-  }}
-
-  const scopeAll = IS_ADMIN && document.getElementById("scopeSelect") && document.getElementById("scopeSelect").value === "all";
-  list.innerHTML = filtered.map((c, idx) => {{
-    const isAct = activeChat && activeChat.connection_id === c.connection_id && activeChat.chat_id === c.chat_id && isDesktop();
-    const init = esc((c.chat_title || "?").slice(0, 2).toUpperCase());
-    return `
-      <div style="--i:${{idx}}" class="chat-card glass glass-sheen pressable ${{isAct ? "glass-lens" : ""}}"
-           data-select-conn="${{esc(c.connection_id)}}" data-select-chat="${{c.chat_id}}">
-        <div class="avatar">${{init}}</div>
-        <div class="chat-meta">
-          <div class="chat-top">
-            <span class="chat-name">${{esc(c.chat_title)}}</span>
-            <span class="chat-time">${{fmtShort(c.last_date)}}</span>
-          </div>
-          <div class="chat-prev">${{esc(c.last_preview)}}</div>
-          <div class="badges">
-            ${{c.deleted_count ? `<span class="tag tag-del">🗑 ${{c.deleted_count}}</span>` : ""}}
-            ${{c.edited_count ? `<span class="tag tag-ed">✏️ ${{c.edited_count}}</span>` : ""}}
-            ${{c.ttl_count ? `<span class="tag tag-ttl">🔥 ${{c.ttl_count}}</span>` : ""}}
-            <span class="tag tag-cnt">${{c.total_count}}</span>
-            ${{scopeAll ? `<span class="tag tag-cnt">👤 ${{c.owner_user_id}}</span>` : ""}}
-          </div>
-        </div>
-      </div>
-    `;
-  }}).join("");
-}}
-
-function selectChat(connId, chatId) {{
-  const meta = allChats.find(c => c.connection_id === connId && c.chat_id === chatId);
-  activeChat = {{
-    connection_id: connId,
-    chat_id: chatId,
-    chat_title: meta ? meta.chat_title : `Чат ${{chatId}}`,
-  }};
-  document.getElementById("activeChatTitle").textContent = activeChat.chat_title;
-  document.getElementById("activeChatSub").textContent = meta
-    ? `${{meta.deleted_count}} удалено · ${{meta.edited_count}} правки · ${{meta.ttl_count || 0}} однораз.`
-    : "";
-  document.getElementById("exportBtns").style.display = "flex";
-
-  if (!isDesktop()) {{
-    const cl = document.getElementById("chatListView");
-    const tv = document.getElementById("chatThreadView");
-    cl.classList.remove("pane-visible");
-    cl.classList.add("pane-hidden-left");
-    tv.classList.remove("pane-hidden-right");
-    tv.classList.add("pane-visible");
-  }}
-  if (currentBottomTab === "media" || currentBottomTab === "summary") {{
-    switchBottomTab("chats", 0, false);
-  }}
-  syncBackButton();
-  renderChats();
-  lastMsgsHash = "";
-  loadMessages(true);
-}}
-
-function goBackToList() {{
-  activeChat = null;
-  document.getElementById("exportBtns").style.display = "none";
-  if (!isDesktop()) {{
-    const cl = document.getElementById("chatListView");
-    const tv = document.getElementById("chatThreadView");
-    tv.classList.remove("pane-visible");
-    tv.classList.add("pane-hidden-right");
-    cl.classList.remove("pane-hidden-left");
-    cl.classList.add("pane-visible");
-  }}
-  syncBackButton();
-  renderChats();
-}}
-
-async function loadMessages(scrollBottom = false) {{
-  if (!activeChat) return;
-  const url = `/api/chats/${{encodeURIComponent(activeChat.connection_id)}}/${{activeChat.chat_id}}/messages?filter=${{msgFilter}}`;
-  const res = await fetch(url, {{ headers: authHeaders() }});
-  if (res.status === 401) {{ location.href = "/"; return; }}
-  if (!res.ok) return;
-  const data = await res.json();
-  const msgs = data.messages || [];
-  const sig = JSON.stringify(msgs);
-  if (!scrollBottom && sig === lastMsgsHash) return;
-  lastMsgsHash = sig;
-  rawMessages = msgs;
-  renderMessages(scrollBottom);
-}}
-
-function passesDateFilter(ts, mode) {{
-  if (mode === "all") return true;
-  const nowSec = Math.floor(Date.now() / 1000);
-  const k = dayKey(ts);
-  if (mode === "today") return k === dayKey(nowSec);
-  if (mode === "yesterday") return k === dayKey(nowSec - 86400);
-  if (mode === "7d") return ts >= nowSec - 7 * 86400;
-  if (mode === "30d") return ts >= nowSec - 30 * 86400;
-  return true;
-}}
-
-function toggleAccordion(btn) {{
-  btn.closest(".accordion").classList.toggle("open");
-}}
-
-function renderMessages(scrollBottom = false) {{
-  const box = document.getElementById("messages");
-  const q = document.getElementById("msgSearchInput").value.trim().toLowerCase();
-  const df = document.getElementById("dateFilterSelect").value;
-
-  const filtered = rawMessages.filter(m => {{
-    if (!passesDateFilter(m.message_date, df)) return false;
-    if (q) {{
-      const hitText = (m.text || "").toLowerCase().includes(q) || (m.sender_name || "").toLowerCase().includes(q);
-      const hitEdits = (m.edits || []).some(e => (e.old_text || "").toLowerCase().includes(q));
-      if (!hitText && !hitEdits) return false;
-    }}
-    return true;
-  }});
-
-  if (!filtered.length) {{
-    box.innerHTML = '<div class="empty">По выбранным фильтрам сообщений нет.</div>';
-    return;
-  }}
-
-  let prevDay = "";
-  const chunks = [];
-  filtered.forEach((m, idx) => {{
-    const dk = dayKey(m.message_date);
-    if (dk !== prevDay) {{
-      prevDay = dk;
-      chunks.push(`<div class="day-sep"><span class="glass">${{esc(dayLabel(m.message_date))}}</span></div>`);
-    }}
-
-    const side = m.is_outgoing ? "out" : "in";
-    const statusCls = m.deleted ? "is-deleted" : (m.edit_count ? "is-edited" : "");
-    const sender = m.is_outgoing ? "Вы" : (m.sender_name || "Собеседник");
-
-    let mediaHtml = "";
-    if (m.has_media && m.media_url) {{
-      const viewUrl = esc(withToken(m.media_url));
-      const dlUrl = esc(withToken(m.media_url, "download=1"));
-      if (m.media_type === "photo" || m.media_type === "sticker") {{
-        mediaHtml = `
-          <div class="media-box">
-            <img src="${{viewUrl}}" data-lightbox="${{viewUrl}}" alt="" />
-            <div class="media-actions"><a class="dl-btn pressable" href="${{dlUrl}}" download>⬇ Скачать</a></div>
-          </div>`;
-      }} else if (m.media_type === "video" || m.media_type === "animation") {{
-        mediaHtml = `
-          <div class="media-box">
-            <video controls preload="metadata" src="${{viewUrl}}"></video>
-            <div class="media-actions"><a class="dl-btn pressable" href="${{dlUrl}}" download>⬇ Скачать</a></div>
-          </div>`;
-      }} else if (m.media_type === "video_note") {{
-        mediaHtml = `
-          <div class="media-box">
-            <video class="circle" controls preload="metadata" src="${{viewUrl}}"></video>
-            <div class="media-actions"><a class="dl-btn pressable" href="${{dlUrl}}" download>⬇ Скачать</a></div>
-          </div>`;
-      }} else if (m.media_type === "voice" || m.media_type === "audio") {{
-        mediaHtml = `
-          <div class="media-box">
-            <audio controls preload="metadata" src="${{viewUrl}}"></audio>
-            <div class="media-actions"><a class="dl-btn pressable" href="${{dlUrl}}" download>⬇ Скачать</a></div>
-          </div>`;
-      }} else {{
-        mediaHtml = `
-          <div class="media-box">
-            <div class="media-actions"><a class="dl-btn pressable" href="${{dlUrl}}" download>📎 Скачать файл</a></div>
-          </div>`;
-      }}
-    }}
-
-    let editsHtml = "";
-    if (m.edits && m.edits.length) {{
-      const rows = m.edits.map((e, i) => `
-        <div><b>Версия #${{i+1}} (${{fmtTime(e.edited_at)}}):</b> ${{esc(e.old_text || "[без текста]")}}</div>
-      `).join("");
-      editsHtml = `
-        <div class="accordion">
-          <button type="button" class="acc-btn" onclick="toggleAccordion(this)">
-            <span>История правок: было → стало (${{m.edits.length}})</span>
-            <span class="acc-chev">▶</span>
-          </button>
-          <div class="acc-body"><div class="acc-inner"><div class="acc-list">
-            ${{rows}}
-            <div style="color:#fde68a;"><b>Стало:</b> ${{esc(m.text || "[без текста]")}}</div>
-          </div></div></div>
-        </div>`;
-    }}
-
-    chunks.push(`
-      <div class="msg-wrap ${{side}}" style="--i:${{idx}}">
-        <div class="bubble ${{statusCls}}">
-          <div class="msg-top">
-            <span class="sender">${{esc(sender)}}</span>
-            ${{m.deleted ? '<span class="tag tag-del">УДАЛЕНО</span>' : ""}}
-            ${{m.edit_count ? '<span class="tag tag-ed">ИЗМЕНЕНО</span>' : ""}}
-            ${{m.has_protected_content ? '<span class="tag tag-ttl">ОДНОРАЗОВОЕ</span>' : ""}}
-          </div>
-          ${{mediaHtml}}
-          ${{m.text ? `<div class="msg-text">${{esc(m.text)}}</div>` : ""}}
-          ${{editsHtml}}
-          <div class="msg-time">${{fmtTime(m.message_date)}}</div>
-        </div>
-      </div>
-    `);
-  }});
-
-  box.innerHTML = chunks.join("");
-  if (scrollBottom) box.scrollTop = box.scrollHeight;
-}}
-
-async function loadMediaFeed() {{
-  const grid = document.getElementById("mediaGrid");
-  const params = scopeParams();
-  const res = await fetch("/api/media-feed?" + params.toString(), {{ headers: authHeaders() }});
-  if (res.status === 401) {{ location.href = "/"; return; }}
-  const data = await res.json();
-  const items = data.items || [];
-  if (!items.length) {{
-    grid.innerHTML = '<div class="empty" style="grid-column:1/-1;">Сохранённых медиафайлов пока нет.</div>';
-    return;
-  }}
-  grid.innerHTML = items.map((item, idx) => {{
-    const viewUrl = esc(withToken(item.media_url));
-    const dlUrl = esc(withToken(item.media_url, "download=1"));
-    let preview = `<div class="media-thumb" style="display:grid;place-items:center;font-size:26px;">📎</div>`;
-    if (item.media_type === "photo" || item.media_type === "sticker") {{
-      preview = `<img class="media-thumb" src="${{viewUrl}}" data-lightbox="${{viewUrl}}" alt="" />`;
-    }} else if (item.media_type === "video" || item.media_type === "video_note" || item.media_type === "animation") {{
-      preview = `<video class="media-thumb" muted preload="metadata" src="${{viewUrl}}"></video>`;
-    }} else if (item.media_type === "voice" || item.media_type === "audio") {{
-      preview = `<div class="media-thumb" style="display:flex;flex-direction:column;justify-content:center;padding:8px;gap:6px;"><span style="font-size:20px;text-align:center;">🎙</span><audio controls preload="metadata" src="${{viewUrl}}" style="width:100%;"></audio></div>`;
-    }}
-    return `
-      <div class="media-tile glass" style="--i:${{idx}}">
-        ${{preview}}
-        <div style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${{esc(item.chat_title)}}</div>
-        <div style="font-size:10px;color:var(--muted);">${{fmtShort(item.message_date)}} ${{item.has_protected_content ? "· 🔥" : ""}} ${{item.deleted ? "· 🗑" : ""}}</div>
-        <div style="display:flex;gap:5px;">
-          <button class="dl-btn pressable" style="flex:1;justify-content:center;" data-select-conn="${{esc(item.connection_id)}}" data-select-chat="${{item.chat_id}}">💬 Чат</button>
-          <a class="dl-btn pressable" href="${{dlUrl}}" download>⬇</a>
-        </div>
-      </div>
-    `;
-  }}).join("");
-}}
-
-function fmtBytes(n) {{
-  const gb = 1024 * 1024 * 1024;
-  const mb = 1024 * 1024;
-  if (n >= gb) return (n / gb).toFixed(2) + " ГБ";
-  if (n >= mb) return (n / mb).toFixed(1) + " МБ";
-  return Math.max(0, Math.round(n / 1024)) + " КБ";
-}}
-
-function renderSummary() {{
-  const stBox = document.getElementById("storageCardBody");
-  if (stBox) {{
-    stBox.innerHTML = `
-      <div style="display:flex;justify-content:space-between;color:#fff;font-weight:600;">
-        <span>Статус лимитов</span>
-        <span style="color:#6ee7b7;">♾️ Без ограничений</span>
-      </div>
-      <div style="font-size:12px;line-height:1.5;color:var(--muted);">
-        Все фото, видео, голосовые и кружки сразу сохраняются в ваш личный чат с ботом (облако Telegram) и не занимают диск сервера. Лимитов по ГБ и дням хранения нет.
-      </div>
-    `;
-  }}
-
-  const g = document.getElementById("summaryGrid");
-  const topBox = document.getElementById("summaryTopChats");
-  g.innerHTML = `
-    <div class="sum-kpi"><strong>${{(summaryData.chats_count || 0).toLocaleString("ru-RU")}}</strong><span>Диалогов в архиве</span></div>
-    <div class="sum-kpi"><strong>${{(summaryData.total_messages || 0).toLocaleString("ru-RU")}}</strong><span>Всего сообщений</span></div>
-    <div class="sum-kpi"><strong style="color:#fca5a5;">${{(summaryData.deleted_count || 0).toLocaleString("ru-RU")}}</strong><span>Удалено собеседниками</span></div>
-    <div class="sum-kpi"><strong style="color:#fde68a;">${{(summaryData.edited_count || 0).toLocaleString("ru-RU")}}</strong><span>Изменено</span></div>
-    <div class="sum-kpi"><strong style="color:#e9d5ff;">${{(summaryData.ttl_count || 0).toLocaleString("ru-RU")}}</strong><span>Одноразовых (TTL)</span></div>
-    <div class="sum-kpi"><strong>${{(summaryData.media_count || 0).toLocaleString("ru-RU")}}</strong><span>Медиафайлов</span></div>
-  `;
-  const ranked = [...allChats]
-    .sort((a, b) => (b.deleted_count + b.edited_count + (b.ttl_count || 0)) - (a.deleted_count + a.edited_count + (a.ttl_count || 0)))
-    .slice(0, 6);
-  topBox.innerHTML = ranked.length ? ranked.map(c => `
-    <div class="glass pressable" style="border-radius:14px;padding:9px 11px;display:flex;justify-content:space-between;align-items:center;gap:8px;"
-         data-select-conn="${{esc(c.connection_id)}}" data-select-chat="${{c.chat_id}}">
-      <span style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${{esc(c.chat_title)}}</span>
-      <span style="font-size:11px;color:var(--muted);flex-shrink:0;">🗑 ${{c.deleted_count}} · ✏️ ${{c.edited_count}} · 🔥 ${{c.ttl_count || 0}}</span>
-    </div>
-  `).join("") : '<div style="font-size:12px;color:var(--muted);">Данных пока нет</div>';
-}}
-
-async function openInBrowser() {{
-  let targetUrl = location.origin + "/";
-  try {{
-    const res = await fetch("/api/browser-link", {{ method: "POST", headers: authHeaders() }});
-    if (res.ok) {{
-      const d = await res.json();
-      if (d.url) targetUrl = location.origin + d.url;
-    }}
-  }} catch (_e) {{}}
-  if (tg && tg.openLink) {{
-    tg.openLink(targetUrl);
-  }} else {{
-    window.open(targetUrl, "_blank", "noopener");
-  }}
-}}
-
-function switchBottomTab(tab, index, autoNavigate = true) {{
-  currentBottomTab = tab;
-  document.getElementById("tabSlider").style.transform = `translateX(${{index * 100}}%)`;
-  document.querySelectorAll(".bottom-tab").forEach(el => el.classList.toggle("active", el.id === `tab-${{tab}}`));
-  document.querySelectorAll(".desktop-tab").forEach(el => el.classList.toggle("active", el.dataset.dtab === tab));
-
-  const mediaView = document.getElementById("mediaTabView");
-  const sumView = document.getElementById("summaryTabView");
-  mediaView.classList.toggle("pane-hidden", tab !== "media");
-  sumView.classList.toggle("pane-hidden", tab !== "summary");
-
-  if (tab === "chats") {{
-    setChatFilter("all");
-    if (autoNavigate && !isDesktop() && activeChat) goBackToList();
-  }} else if (tab === "deleted") {{
-    setChatFilter("deleted");
-    if (autoNavigate && !isDesktop() && activeChat) goBackToList();
-    showToast("Чаты с удалёнными сообщениями");
-  }} else if (tab === "media") {{
-    loadMediaFeed();
-  }} else if (tab === "summary") {{
-    renderSummary();
-  }}
-  syncBackButton();
-}}
-
-function setChatFilter(cf) {{
-  chatFilter = cf;
-  document.querySelectorAll(".cf-btn").forEach(b => b.classList.toggle("glass-lens", b.dataset.cf === cf));
-  renderChats();
-}}
-
-async function exportChat(fmt) {{
-  if (!activeChat) return;
-  const exportUrl = withToken(`/api/chats/${{encodeURIComponent(activeChat.connection_id)}}/${{activeChat.chat_id}}/export?format=${{fmt}}`);
-  showToast(`Подготовка экспорта (${{fmt.toUpperCase()}})...`);
-  try {{
-    const res = await fetch(exportUrl, {{ headers: authHeaders() }});
-    if (!res.ok) {{ showToast("Ошибка экспорта"); return; }}
-    const blob = await res.blob();
-    const objUrl = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = objUrl;
-    a.download = `diath_chat_${{activeChat.chat_id}}.${{fmt}}`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
-    showToast(`Экспорт .${{fmt}} готов`);
-  }} catch (e) {{
-    if (tg && tg.openLink) tg.openLink(location.origin + exportUrl);
-    else showToast("Ошибка скачивания");
-  }}
-}}
-
-function openLightbox(src) {{
-  document.getElementById("lightboxImg").src = src;
-  document.getElementById("lightbox").style.display = "grid";
-}}
-
-document.querySelectorAll(".cf-btn").forEach(btn => {{
-  btn.onclick = () => setChatFilter(btn.dataset.cf);
-}});
-document.querySelectorAll(".mf-btn").forEach(btn => {{
-  btn.onclick = () => {{
-    msgFilter = btn.dataset.mf;
-    document.querySelectorAll(".mf-btn").forEach(b => b.classList.toggle("glass-lens", b === btn));
-    lastMsgsHash = "";
-    loadMessages(true);
-  }};
-}});
-
-let _searchDebounce = null;
-document.getElementById("searchInput").addEventListener("input", () => {{
-  clearTimeout(_searchDebounce);
-  _searchDebounce = setTimeout(() => {{ lastChatsHash = ""; loadChats(true); }}, 260);
-}});
-document.addEventListener("click", (e) => {{
-  const lbTarget = e.target.closest("[data-lightbox]");
-  if (lbTarget) {{
-    openLightbox(lbTarget.dataset.lightbox);
-    return;
-  }}
-  const chatTarget = e.target.closest("[data-select-conn][data-select-chat]");
-  if (chatTarget) {{
-    selectChat(chatTarget.dataset.selectConn, Number(chatTarget.dataset.selectChat));
-  }}
-}});
-document.getElementById("msgSearchInput").addEventListener("input", () => renderMessages(false));
-document.getElementById("dateFilterSelect").addEventListener("change", () => renderMessages(false));
-
-if (IS_ADMIN) {{
-  const sEl = document.getElementById("scopeSelect");
-  const oEl = document.getElementById("ownerSelect");
-  if (sEl) sEl.addEventListener("change", () => {{ lastChatsHash = ""; loadChats(true); if (currentBottomTab === "media") loadMediaFeed(); }});
-  if (oEl) oEl.addEventListener("change", () => {{ lastChatsHash = ""; loadChats(true); if (currentBottomTab === "media") loadMediaFeed(); }});
-}}
-
-document.getElementById("liveBtn").onclick = () => {{
-  liveEnabled = !liveEnabled;
-  document.getElementById("liveBtn").classList.toggle("off", !liveEnabled);
-  showToast(liveEnabled ? "Live-обновление включено" : "Live-обновление на паузе");
-}};
-
-window.addEventListener("resize", () => {{ syncBackButton(); renderChats(); }});
-window.addEventListener("keydown", (e) => {{
-  if (e.key === "Escape") {{
-    const lb = document.getElementById("lightbox");
-    if (lb && lb.style.display === "grid") lb.style.display = "none";
-  }}
-}});
-loadChats(true);
-setInterval(() => {{
-  if (!liveEnabled) return;
-  loadChats(false);
-  if (activeChat) loadMessages(false);
-}}, 5000);
+const BOOT = {boot_json};
+{_APP_JS}
 </script>
 </body>
 </html>"""

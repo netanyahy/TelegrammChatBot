@@ -1,6 +1,6 @@
 # DiaTh — Telegram Business Archive & Mini App
 
-Self-hosted Telegram Business бот и веб-панель (Telegram Mini App в стиле Liquid Glass) для перехвата удалённых и изменённых сообщений, сохранения одноразовых медиа, без лимитов по ГБ и дням (медиа пересылаются в облако Telegram клиента, диск сервера не забивается).
+Self-hosted Telegram Business бот и веб-панель (Telegram Mini App) для перехвата удалённых и изменённых сообщений, сохранения одноразовых медиа, без лимитов по ГБ и дням (медиа пересылаются в облако Telegram клиента, диск сервера не забивается).
 
 > 🤖 **Живой пример бота:** [@DiaThGuardBot](https://t.me/DiaThGuardBot)
 

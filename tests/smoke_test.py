@@ -199,7 +199,11 @@ async def _run_checks() -> None:
 
             app = build_web_app(cfg, db, bot=_FakeBot())
             async with TestClient(TestServer(app)) as client:
-                assert (await client.get("/")).status == 200
+                r_gate = await client.get("/")
+                assert r_gate.status == 200
+                gate_html = await r_gate.text()
+                assert "LIQUID GLASS" not in gate_html
+                assert "backdrop-filter" not in gate_html
                 assert (await client.get("/api/chats")).status == 401
 
                 r_bad = await client.post("/api/webapp-auth", json={"init_data": "hash=deadbeef&auth_date=9999999999"})
@@ -213,6 +217,14 @@ async def _run_checks() -> None:
                 assert r_buyer.status == 200
                 tok = (await r_buyer.json())["token"]
 
+                r_app = await client.get("/", headers={"X-DiaTh-Token": tok})
+                assert r_app.status == 200
+                app_html = await r_app.text()
+                assert "LIQUID GLASS" not in app_html
+                assert "backdrop-filter" not in app_html
+                assert "#e9d5ff" not in app_html.lower()
+                assert "192,132,252" not in app_html.replace(" ", "")
+
                 r_chats = await client.get("/api/chats", headers={"X-DiaTh-Token": tok})
                 assert r_chats.status == 200
                 cjson = await r_chats.json()
@@ -222,6 +234,14 @@ async def _run_checks() -> None:
                 r_mfeed = await client.get("/api/media-feed", headers={"X-DiaTh-Token": tok})
                 assert r_mfeed.status == 200
                 assert len((await r_mfeed.json())["items"]) == 3
+
+                r_ev = await client.get("/api/events-feed?kind=deleted", headers={"X-DiaTh-Token": tok})
+                assert r_ev.status == 200
+                ev_items = (await r_ev.json())["items"]
+                assert len(ev_items) == 1
+                assert ev_items[0]["message_id"] == 1
+                assert ev_items[0]["deleted"] is True
+                assert len(ev_items[0]["edits"]) == 1
 
                 # Local media download
                 r_media = await client.get(f"/api/media/conn_buyer/202/1?t={tok}&download=1")
@@ -251,6 +271,9 @@ async def _run_checks() -> None:
                 other_tok = create_auth_token(444, cfg.web_secret)
                 assert (await client.get("/api/chats/conn_buyer/202/export", headers={"X-DiaTh-Token": other_tok})).status == 404
                 assert (await client.get("/api/media/conn_buyer/202/2", headers={"X-DiaTh-Token": other_tok})).status == 404
+                r_other_ev = await client.get("/api/events-feed?kind=deleted", headers={"X-DiaTh-Token": other_tok})
+                assert r_other_ev.status == 200
+                assert (await r_other_ev.json())["items"] == []
 
                 # Admin sees all chats and malformed owner_id "--123" doesn't 500
                 admin_tok = create_auth_token(999, cfg.web_secret)
