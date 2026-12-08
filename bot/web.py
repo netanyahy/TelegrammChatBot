@@ -173,23 +173,6 @@ def verify_telegram_webapp_init_data(
     return user_obj
 
 
-def _is_local_admin_port(request: web.Request, config: Config) -> bool:
-    """Allow unauthenticated admin access only on the dedicated loopback WEB_LOCAL_PORT."""
-    if config.web_local_port <= 0 or config.web_local_port == config.web_port or not config.admin_ids:
-        return False
-    if request.remote not in ("127.0.0.1", "::1"):
-        return False
-    if any(request.headers.get(h) for h in PROXY_HEADERS):
-        return False
-    sockname = request.transport.get_extra_info("sockname") if request.transport else None
-    return (
-        isinstance(sockname, tuple)
-        and len(sockname) >= 2
-        and sockname[0] in ("127.0.0.1", "::1")
-        and int(sockname[1]) == config.web_local_port
-    )
-
-
 async def _get_authenticated_user(
     request: web.Request, db: Database, config: Config
 ) -> tuple[int, bool, str | None, bool] | None:
@@ -198,10 +181,6 @@ async def _get_authenticated_user(
         if request.remote in ("127.0.0.1", "::1") and not has_proxy_hdr:
             admin_uid = next(iter(sorted(config.admin_ids)), 0)
             return admin_uid, True, None, False
-
-    if _is_local_admin_port(request, config):
-        admin_uid = next(iter(sorted(config.admin_ids)), 0)
-        return admin_uid, True, None, False
 
     hdr_token = (request.headers.get("X-DiaTh-Token") or "").strip()
     raw_token = (
@@ -370,7 +349,7 @@ def build_web_app(config: Config, db: Database, bot: Any = None) -> web.Applicat
                 config.brand_name,
                 uid,
                 is_admin,
-                no_auth=(config.web_no_auth or tok is None),
+                no_auth=config.web_no_auth,
                 session_token=tok or "",
             ),
             content_type="text/html",
@@ -2423,8 +2402,4 @@ async def start_web_server(config: Config, db: Database, bot: Any = None) -> web
     site = web.TCPSite(runner, host=config.web_host, port=config.web_port)
     await site.start()
     logger.info("Web panel listening on http://%s:%s", config.web_host, config.web_port)
-    if config.web_local_port > 0 and config.web_local_port != config.web_port:
-        local_site = web.TCPSite(runner, host="127.0.0.1", port=config.web_local_port)
-        await local_site.start()
-        logger.info("Local admin web panel listening on http://127.0.0.1:%s", config.web_local_port)
     return runner

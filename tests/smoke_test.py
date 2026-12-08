@@ -81,7 +81,6 @@ async def _run_checks() -> None:
             web_secret="test-secret-key-at-least-32-chars-long",
             web_no_auth=False,
             web_tunnel_log=None,
-            web_local_port=8081,
             base_dir=root,
             db_path=root / "data" / "test.db",
             media_dir=media_dir,

@@ -33,7 +33,6 @@ class Config:
     db_path: Path
     media_dir: Path
     templates_dir: Path
-    web_local_port: int = 0
     max_media_bytes: int = 20 * 1024 * 1024
     source_url: str = "https://github.com/netanyahy/TelegrammChatBot"
 
@@ -98,9 +97,6 @@ def load_config(base_dir: Path | None = None) -> Config:
     web_enabled = _parse_bool_env("WEB_ENABLED", True)
     web_host = os.getenv("WEB_HOST", "127.0.0.1").strip() or "127.0.0.1"
     web_port = _parse_int_env("WEB_PORT", 8080, minimum=1)
-    web_local_port = _parse_int_env("WEB_LOCAL_PORT", 0, minimum=0)
-    if web_local_port and web_local_port == web_port:
-        raise RuntimeError("WEB_LOCAL_PORT must differ from WEB_PORT")
     web_base_url = os.getenv("WEB_BASE_URL", f"http://127.0.0.1:{web_port}").strip().rstrip("/")
     web_secret = os.getenv("WEB_SECRET", "").strip()
     weak_markers = ("replace_with", "changeme", "example", "secret_here", "your_secret")
@@ -142,7 +138,6 @@ def load_config(base_dir: Path | None = None) -> Config:
         web_secret=web_secret,
         web_no_auth=web_no_auth,
         web_tunnel_log=web_tunnel_log,
-        web_local_port=web_local_port,
         base_dir=root,
         db_path=db_path,
         media_dir=media_dir,
